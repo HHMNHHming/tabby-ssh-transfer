@@ -1,0 +1,47 @@
+{
+  "name": "tabby-ssh-transfer",
+  "version": "0.4.0",
+  "description": "SSH transfer panel for Tabby: drag files or folders onto the panel to upload, click or multi-select files to download, over the SSH shell channel",
+  "keywords": [
+    "tabby-plugin",
+    "ssh",
+    "sftp",
+    "file-transfer"
+  ],
+  "main": "dist/index.js",
+  "files": [
+    "dist/index.js",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "scripts": {
+    "build": "webpack --config webpack/webpack.config.js",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "package": "bash scripts/package-offline.sh",
+    "test:prepare": "tsc src/engine.ts --outDir test/build --module commonjs --target es2020 --esModuleInterop --skipLibCheck --moduleResolution node --types node --lib es2020",
+    "test:direct": "npm run test:prepare && node test/direct.test.js",
+    "test": "npm run test:direct",
+    "prepublishOnly": "npm run typecheck && npm run build"
+  },
+  "devDependencies": {
+    "@angular/common": "15.2.10",
+    "@angular/core": "15.2.10",
+    "@angular/forms": "15.2.10",
+    "@types/node": "18.19.64",
+    "rxjs": "7.8.1",
+    "ssh2": "1.17.0",
+    "ts-loader": "9.5.1",
+    "typescript": "4.9.5",
+    "webpack": "5.95.0",
+    "webpack-cli": "5.1.4"
+  },
+  "homepage": "https://github.com/HHMNHHming/tabby-ssh-transfer#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HHMNHHming/tabby-ssh-transfer.git"
+  },
+  "bugs": {
+    "url": "https://github.com/HHMNHHming/tabby-ssh-transfer/issues"
+  },
+  "author": "wangyiming",
+  "license": "MIT"
+}

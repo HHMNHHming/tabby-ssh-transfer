@@ -1,0 +1,17 @@
+# dependencies and local caches
+node_modules/
+.npmcache/
+
+# build output
+dist/
+dist-offline/
+test/build/
+*.tgz
+
+# internal screenshots / local notes
+docs/
+
+# OS / logs
+.DS_Store
+*.log
+npm-debug.log*
