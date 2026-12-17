@@ -210,7 +210,7 @@ CI：`.github/workflows/ci.yml` 在 push 到 `main` 或 Pull Request 时自动�
 
 ```bash
 # 直连模式（本地 mock SSH 服务器，不需要真实环境；会先把 src/engine.ts 编译到 test/build/）
-# 覆盖密码认证 + 私钥认证、list/upload/download/rename，以及 stat/create/copy/move/remove/chmod/chown/identity/exec 等右键引擎命令、中文/空格路径
+# 覆盖密码认证 + 私钥认证、list/upload/download/rename，以及 stat/create/copy/move/remove/chmod/chown/identity/exec 等右键引擎命令
 npm run test:direct
 # 真实堡垒机（先编译引擎，再设置密码运行；会创建目标机 /tmp 下的临时文件并在结束时清理，需自行确认）
 npm run test:prepare
