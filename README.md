@@ -1,8 +1,8 @@
 # Tabby SSH 快传（tabby-ssh-transfer）
 
-在 Tabby 的 SSH 标签页右侧加一个「SSH 快传」面板：**把文件或文件夹拖到面板上即可上传，点击文件即可下载，也可以多选文件批量下载**，不用依赖 SFTP。适用于 SSHD 只开放交互式 shell 的堡垒机，也适用于普通 SSH 主机。
+在 Tabby 的 SSH 标签页右侧加一个「SSH 快传」面板：**把文件或文件夹拖到面板上即可上传，点击文件即可下载，也可以多选文件批量下载；右键文件/文件夹或空白处可以使用重命名、复制/移动、删除、新建、权限、下载、复制路径等操作**，不用依赖 SFTP。适用于 SSHD 只开放交互式 shell 的堡垒机，也适用于普通 SSH 主机。
 
-- 版本：0.4.0
+- 版本：0.6.0
 - 平台：macOS（暂不支持 Windows / Linux）
 - 已验证：Tabby 1.0.238（macOS arm64）；交互式 shell 堡垒机模式；普通 SSH shell 直连模式
 - 不再需要系统里安装 Node.js：传输引擎已打包进插件
@@ -10,15 +10,27 @@
 ## 功能
 
 - **点击下载**：点文件行的文件名/行 → 下载到本地下载目录（默认 `~/Downloads`），完成后显示大小与耗时；同名文件会自动改名为 `name (1).ext`，不覆盖。下载后做 SHA-256 与大小校验。
-- **多选下载**：点标题栏「多选」进入多选模式，点击文件行勾选（可「全选」），再点「下载所选」把选中的文件逐个下载到本地下载目录；下载完成后自动退出多选，恢复单击下载。切换目录会清空已选项；目录行始终是点击进入。
+- **多选下载**：点标题栏「多选」进入多选模式，点击文件行勾选（可「全选」），再点「下载所选」把选中的文件逐个下载到本地下载目录；全部成功后自动退出多选，恢复单击下载。如果部分文件失败，会保持多选并只重新勾选失败项，方便重试；取消时保留原选择。切换目录会清空已选项；目录行始终是点击进入。
 - **拖拽上传**：把文件或文件夹拖到面板任意位置；也提供「上传本地文件」和「上传本地文件夹」两个按钮。单个文件上传到当前目录；文件夹会在当前目录下创建同名文件夹并保留相对目录结构（包括空目录）。上传完成后做 SHA-256 校验。
-- **多选与文件夹上传细节**：同名文件会被覆盖；跳过符号链接、特殊文件与 `.DS_Store`；「上传本地文件夹」按钮选择的文件夹若内部没有任何文件（只有空目录），不会创建远端目录（可改用拖拽文件夹）。
+- **上传冲突处理**：上传前会检查目标位置是否存在同名文件；有冲突时弹出对话框列出冲突项，可选择「跳过冲突」「自动重命名」（如 `name (1).ext`）或「覆盖」；文件夹上传会逐文件检查并统一处理冲突。跳过符号链接、特殊文件与 `.DS_Store`；「上传本地文件夹」按钮选择的文件夹若内部没有任何文件（只有空目录），不会创建远端目录（可改用拖拽文件夹）。
+- **进度与取消**：上传、下载、复制/移动、删除、权限修改、下载文件夹等操作会在底部显示进度（文件名、第几项/共几项或百分比），并可点「取消」中断当前操作；取消后界面恢复可操作状态（已经执行完成的部分可能已生效）。下载文件夹取消时会清理远端临时归档。
+- **右键菜单（文件 / 文件夹）**：在文件或文件夹行上右键，菜单包括：
+  - **下载**（文件）/ **下载文件夹**（目录，下载到本地下载目录下的同名文件夹，已存在时自动加 ` (1)` 等后缀）。下载文件夹会优先在远端用 `tar` 打包后经现有传输通道取回，在本地校验条目后解压（保留空目录、跳过符号链接/特殊文件）；远端没有 `tar` 或打包失败时自动退回逐个文件下载；取消或失败会清理临时归档；
+  - **重命名…**：输入新名称后回车确认（或点「重命名」按钮；Esc / 点空白处取消）。不移动文件位置，目标名称已存在时拒绝覆盖并给出提示；目录也可以重命名；
+  - **复制 / 移动…**：输入目标目录（默认当前目录，支持相对路径按当前目录解析，也可点「浏览…」从目录列表中选目标目录），点「复制」或「移动」；目标目录不存在/不是目录会报错；确认前会检查目标冲突（同名项），可选择「覆盖」「跳过冲突项」或「取消」；阻止源与目标相同或把文件夹复制/移动到自身子目录内；
+  - **复制路径**：把该项的远端完整路径复制到剪贴板（多选模式下右键已选文件时复制全部选中项路径，每行一个）；
+  - **权限…**：修改八进制权限（支持 3–4 位，如 `755`、`4755`）、rwx 勾选网格以及 Setuid / Setgid / Sticky 复选框；支持「递归应用到文件夹内的所有内容」；远端账号为 root 时还可修改所有者 / 属组（带名称下拉候选）；非 root 账号隐藏所有者/属组；
+  - **删除**：弹出确认框列出待删除项，包含文件夹时提示「文件夹及其中所有内容会被永久删除，无法恢复」；确认后逐项删除（目录递归删除）并汇总结果。
+  - 多选模式下，如果右键的是已选文件，则删除 / 复制移动 / 复制路径 / 权限作用于整个选区；重命名仅作用于被右键的那一项。左键单击文件下载的行为保持不变（多选模式下左键仍为勾选）。
+- **空白处右键**：在当前目录空白处右键，可「新建文件…」「新建文件夹…」「复制路径」「权限…」（新建时名称不能为空/`.`/`..`/含 `/`；目标已存在会报错；新建后自动刷新列表）。在文件行/文件夹行右键也提供「新建文件…」「新建文件夹…」入口。
+- **快捷键**：焦点在面板上且不在输入框时，`F2` 重命名当前右键项（或多选中唯一选中的文件），`Delete` 打开当前右键项（或多选选中项）的删除确认框；`Esc` 关闭菜单/对话框。
+- **右键尊重当前权限与类型**：重命名、新建、复制/移动、删除、权限、下载文件夹等操作都通过远端 shell 命令完成（`mv` / `cp -a` / `rm -rf` / `mkdir` / `chmod` / `chown` / `tar`），不依赖 SFTP。
 - **文件列表**：目录点击进入，支持 `↑`、刷新、输入路径跳转、`~` 主目录；显示大小与修改时间。
 - **资源识别**：堡垒机模式下自动展开资源菜单并选择资源：优先从终端里已输入的「正在连接 xxx…」推断，其次用配置的默认资源，最后在面板下拉里切换（切换会重新连接）。
 - **两种远端**：
   - **堡垒机**：SSH 连接到堡垒机后在「操作命令」菜单里自动选择资源并进入目标机 shell；
   - **普通 SSH 主机（直连）**：没有资源菜单时自动识别为直连 shell，直接在当前主机上列目录/传输。
-- **密码来源**（按顺序）：profile 的 `options.password`（config.yaml 明文）→ Tabby 钥匙串 / vault（`PasswordStorageService`）→ 提示去 Tabby 里「Set password」。
+- **认证来源**：支持密码、私钥文件、SSH Agent 与 keyboard-interactive。按 SSH 配置的 `auth` 方式取凭据：密码取 profile 的 `options.password`（config.yaml 明文）→ Tabby 钥匙串 / vault（`PasswordStorageService`）；私钥取 `options.privateKeys` 中第一个可用文件（支持 `%h`/`%r` 占位符，跳过 `.pub`、PuTTY 格式与不存在的文件），私钥口令通过 Tabby 钥匙串按私钥内容哈希读取；Agent 使用 `SSH_AUTH_SOCK`。`auth` 为空时依次尝试密码 / 私钥 / Agent；都没有时会提示「没有可用的登录凭据」，请在 Tabby 该账号设置里保存密码、添加私钥，或确认 SSH Agent 正在运行，然后点「重试连接」。
 - **配置方式**：`config.yaml` 的 `sshTransfer` 段，或 Tabby 设置页「SSH 快传」（两者读写同一份配置）。
 - **钉住 / 收起**：标题栏最右的图钉按钮可取消钉住，把右侧面板收成一条窄把手（图钉 + 竖排「快传」）；点把手重新展开。收起时传输连接保持在后台，不会重连；状态保存在 `sshTransfer.pinned`（默认 `true`）。
 
@@ -31,17 +43,17 @@
 3. 重启 Tabby，连接已列入配置的 SSH 主机，右侧会出现「SSH 快传」面板；
 4. 首次使用请先到 **设置 → SSH 快传** 填写要启用的 SSH 主机。
 
-插件市场安装由 Tabby 通过 npm 下载，不需要使用者安装 Node.js。发布到 npm 的包只包含 `dist/index.js`、`README.md`、`LICENSE`、`THIRD_PARTY_NOTICES.md` 和 `package.json`，不包含源码、截图与离线安装脚本。
+插件市场安装由 Tabby 通过 npm 下载，不需要使用者安装 Node.js。发布到 npm 的包只包含 `dist/index.js`、`README.md`、`CHANGELOG.md`、`LICENSE`、`THIRD_PARTY_NOTICES.md` 和 `package.json`，不包含源码、截图与离线安装脚本。
 
 > 兼容性：当前在 macOS + Tabby 1.0.238 上验证；升级 Tabby 后如果面板没有出现，请先回退到离线包或旧版插件。
 
 ### 方式二：离线包安装（无需联网）
 
-使用者拿到 `tabby-ssh-transfer-0.4.0.zip`：
+使用者拿到 `tabby-ssh-transfer-0.6.0.zip`：
 
 ```bash
-unzip tabby-ssh-transfer-0.4.0.zip
-cd tabby-ssh-transfer-0.4.0
+unzip tabby-ssh-transfer-0.6.0.zip
+cd tabby-ssh-transfer-0.6.0
 ./install.sh
 ```
 
@@ -66,7 +78,7 @@ cd tabby-ssh-transfer-0.4.0
 1. 启动 Tabby，连接目标 SSH 主机（需已列入 `sshTransfer.hosts`）；
 2. 右侧出现「SSH 快传」面板，标题旁显示 `资源 2` 或 `直连 host:port`；
 3. 等状态变为已连接后会列出当前目录（目标机 `~`/`/root` 或堡垒机目标机默认目录）；
-4. 点击文件下载 / 点「多选」勾选多个文件后点「下载所选」/ 拖文件或文件夹到面板上传（或点上传按钮）；底部进度条显示进度，出错时会显示原因和「重试连接」。
+4. 点击文件下载 / 点「多选」勾选多个文件后点「下载所选」/ 拖文件或文件夹到面板上传（或点上传按钮）；右键文件或文件夹可下载/下载文件夹、新建文件/文件夹、重命名、复制/移动（可点「浏览…」选目录）、复制路径、改权限、删除；在列表空白处右键可新建文件/文件夹；上传遇到同名文件会弹出冲突处理；底部进度条显示进度并带「取消」按钮，出错时会显示原因和「重试连接」。
 5. 点标题栏最右的图钉按钮可把面板收起为右侧窄条，再点窄条重新展开（不会重新连接）。
 
 注意：
@@ -129,21 +141,29 @@ sshTransfer:
 
 ## 工作原理
 
-- 插件渲染进程内直接建立独立的 `ssh2` 连接（密码认证，`keyboard-interactive` 兜底），打开交互式 shell（PTY 200x44）；
+- 插件渲染进程内直接建立独立的 `ssh2` 连接（支持密码、私钥文件、SSH Agent 与 `keyboard-interactive`），打开交互式 shell（PTY 200x44）；
 - **不调用 SFTP/SCP/direct-tcpip/exec**；列目录、下载、上传全部通过在远端 shell 里执行 `pwd` / `find` / `gzip | base64` / `base64 -d` 等命令完成；
 - 下载：远端 `gzip -1 -c -- file | base64 -w0`，用随机标记包住输出；本地流式 base64 解码 → gunzip → 写 `.part`，同时算 SHA-256，校验后重命名；
 - 上传：本地 base64 流式发送，远端 `stty -icanon -echo; head -c N | base64 -d > tmp; mv tmp dest`，完成后对比远端 `sha256sum` 与本地哈希；上传文件夹时先 `mkdir -p` 创建远端目录，再逐个文件上传；
+- 重命名：远端 shell 执行 `[ -e 目标 ]` 检查后用 `mv -- 旧 新` 完成，不覆盖已存在的目标；右键菜单其他操作：新建用 `: > 文件` / `mkdir`；删除用 `rm -rf`；复制/移动用 `cp -a` / `mv`（冲突确认后先删目标）；权限用 `chmod -- 八进制` / `chown -- 用户:组`（可选 `-R` 递归）；
+- 下载文件夹：远端 `tar -czf /tmp/qft-dl-<随机>.tgz -C 父目录 ./文件夹`，通过现有下载通道取回后在本地用 `tar -tzf` 校验全部条目（拒绝绝对路径与 `..`）再解压，并移除符号链接；最后清理本地与远端归档；
+- 长任务通过引擎的 `cancel()` 向远端 shell 写 Ctrl-C 并拒绝等待中的请求，进度由 engine 事件驱动底部进度条；
+- 认证：密码、私钥（读取首个可用私钥文件，私钥口令经 Tabby 钥匙串按内容哈希读取）或 SSH Agent 通过 ssh2 连接参数完成；`keyboard-interactive` 用密码/口令兜底；
 - 传输数据走 SSH 的 shell channel，不是 stdio；文件大小不受限制，受会话时长/磁盘空间/网络速度限制（实测约 2–3 MB/s，10MB 上传约 4s、下载约 6s）；
-- 不支持断点续传、并行传输、整目录下载（可多选文件批量下载；目录请先打包成 tar）；文件夹上传跳过符号链接与特殊文件，不保留文件权限/时间戳；只支持密码 / keyboard-interactive 认证，暂不支持私钥文件认证；
+- 不支持断点续传、并行传输与「暂停/续传」；取消会向远端命令发送 Ctrl-C，已经完成的部分不会回滚（复制/移动/删除可能部分生效）；不支持本地标签页面板、不支持「打开 / 用默认应用打开」；下载文件夹依赖本地 `tar`（macOS 自带），远端缺少 `tar` 或打包失败时退回逐个文件下载；右键菜单 / 空白处新建等操作需要远端具备 `mv`/`cp`/`rm`/`mkdir`/`chmod`/`chown`/`tar` 等命令（常见 Linux 发行版均有）；`chown` 需要远端为 root；复制冲突时「覆盖」会先删除目标同名文件/文件夹再复制/移动；文件夹上传跳过符号链接与特殊文件，不保留文件权限/时间戳；只使用第一个可用的私钥文件（`options.privateKeys` 顺序），不支持 PuTTY `.ppk` 格式；私钥口令只从 Tabby 钥匙串读取，若未保存则无法解密带口令的私钥；
 - 引擎里对输出缓冲和背压做了处理（`pause`/`resume`、`write` 回调），内存占用与文件大小无关。
 
 ## 故障排查
 
 - **面板不出现**：检查 `config.yaml` 里 `sshTransfer.enabled` 是否为 true、`hosts` 是否包含当前 `host:port`（默认 `hosts` 为空，需要在设置页或 `config.yaml` 里自行添加目标主机）；保存配置后稍等或重开标签页；查看 `~/Library/Application Support/tabby/log.txt` 是否出现 `[ssh-transfer] mounted panel` 和加载错误。
-- **提示没有密码**：在 Tabby 里编辑该 SSH 配置并保存密码（或先连一次终端并输入密码/保存到钥匙串），再点面板「重试连接」；密码顺序见上。
+- **提示没有可用的登录凭据**：在 Tabby 里编辑该 SSH 配置并保存密码、添加私钥（Set password / 关联私钥文件），或确认 SSH Agent 正在运行；然后点面板「重试连接」。认证来源见上。
 - **连接超时/菜单识别失败**：本插件对堡垒机菜单的识别基于 `操作命令` 或 `[n] user@IP (name)` 行与提示符；如果堡垒机菜单改版，请反馈实际菜单文本。直连模式下目标机提示符需以 `#` 或 `$` 结尾。
-- **改密码后连不上**：面板每次连接都会读取当前 config.yaml / 钥匙串里的最新密码；改完密码重开 SSH 标签页或重启 Tabby 即可。
+- **改密码 / 换私钥后连不上**：面板每次连接都会读取当前 config.yaml / 钥匙串里的最新凭据；改完密码、换私钥或更新私钥口令后重开 SSH 标签页或重启 Tabby 即可。
 - **拖拽没反应**：确认拖的是本地文件或文件夹（不是从压缩包/网盘虚拟目录里拖出的项）；Electron 拖拽路径通过 `webUtils.getPathForFile` 获取。
+- **上传时出现「目标已存在」**：选择「覆盖」「跳过冲突」或「自动重命名」；文件夹上传会统一处理所有冲突文件。
+- **F2 / Delete 没反应**：先点一下面板（让焦点不在输入框/终端里），或直接用右键菜单；F2 重命名右键项或多选中唯一选中的文件，Delete 打开删除确认框。
+- **下载文件夹失败 / 很慢**：先确认远端有 `tar`；失败会自动退回逐文件下载。大目录打包需要时间，可点「取消」。
+- **取消后部分操作仍生效**：取消是发送 Ctrl-C 中断远端命令，已经完成的复制/移动/删除不会回滚。
 - **和 tabby-sftp-panel 冲突/断线**：见上文「使用」里的提醒。
 - **回退**：见上节。
 
@@ -166,7 +186,9 @@ tabby-ssh-transfer/
 ├── test/                    # 引擎 harness 与直连 mock 测试
 ├── webpack/                 # 构建配置（ssh2 打包进 bundle）
 ├── scripts/package-offline.sh
+├── .github/workflows/ci.yml # GitHub Actions：typecheck / build / 直连测试
 ├── install.sh / rollback.sh
+├── CHANGELOG.md
 └── README.md
 ```
 
@@ -179,17 +201,22 @@ cd tabby-ssh-transfer
 npm install --cache "$PWD/.npmcache" --no-audit --no-fund
 npm run typecheck
 npm run build          # dist/index.js
-npm run package        # 生成 dist-offline/tabby-ssh-transfer-0.4.0.zip（含安装/回退脚本）
+npm run package        # 生成 dist-offline/tabby-ssh-transfer-0.6.0.zip（含安装/回退脚本）
 ```
+
+CI：`.github/workflows/ci.yml` 在 push 到 `main` 或 Pull Request 时自动执行 typecheck、build、直连模式测试与 npm 包内容检查。
 
 测试：
 
 ```bash
 # 直连模式（本地 mock SSH 服务器，不需要真实环境；会先把 src/engine.ts 编译到 test/build/）
+# 覆盖密码认证 + 私钥认证、list/upload/download/rename，以及 stat/create/copy/move/remove/chmod/chown/identity/exec 等右键引擎命令、中文/空格路径
 npm run test:direct
 # 真实堡垒机（先编译引擎，再设置密码运行；会创建目标机 /tmp 下的临时文件并在结束时清理，需自行确认）
 npm run test:prepare
 TABBY_TRANSFER_PASSWORD=... node test/engine.harness.js --host <主机> --user <用户名> --resource 2 --size 2097152
+# 右键菜单引擎命令（create/stat/chmod/chown/copy/move/remove 等；会在目标机 /tmp 下建临时目录并清理）
+TABBY_TRANSFER_PASSWORD=... node test/context.harness.js --host <主机> --user <用户名> --resource 2
 # 也可以用环境变量 TABBY_TRANSFER_HOST / TABBY_TRANSFER_USER 代替 --host / --user
 ```
 
@@ -200,20 +227,24 @@ TABBY_TRANSFER_PASSWORD=... node test/engine.harness.js --host <主机> --user <
 ```bash
 npm run typecheck
 npm run build
-npm pack --dry-run   # 确认只包含 dist/index.js、THIRD_PARTY_NOTICES.md、README.md、LICENSE、package.json
+npm pack --dry-run   # 确认只包含 dist/index.js、THIRD_PARTY_NOTICES.md、CHANGELOG.md、README.md、LICENSE、package.json
 npm publish --access public
 ```
 
-`prepublishOnly` 已配置为自动执行 `typecheck + build`；`files` 字段只发布 `dist/index.js` 与 `THIRD_PARTY_NOTICES.md`（README、LICENSE、package.json 由 npm 自动附带），源码、截图和离线 zip 不会进入 npm 包。之后发新版需先更新 `package.json` 的 `version` 再 `npm publish`；同一版本号不能重复发布。
+`prepublishOnly` 已配置为自动执行 `typecheck + build`；`files` 字段只发布 `dist/index.js`、`THIRD_PARTY_NOTICES.md` 与 `CHANGELOG.md`（README、LICENSE、package.json 由 npm 自动附带），源码、截图和离线 zip 不会进入 npm 包。之后发新版需先更新 `package.json` 的 `version` 再 `npm publish`；同一版本号不能重复发布。
 
 发布后可用 Tabby 插件管理器同款接口确认索引：
 `https://registry.npmjs.com/-/v1/search?text=keywords%3Atabby-plugin%20ssh-transfer&size=250`。
 
 ## 安全说明
 
-- 插件只使用当前 SSH 配置的密码（或 Tabby 钥匙串中的密码）去连接同一个 SSH 服务器，不额外外发任何数据；
-- 密码只保存在插件进程内存中，不写入磁盘、不打印到日志，也不通过子进程环境变量传递；
+- 插件只使用当前 SSH 配置的凭据（密码、私钥或 SSH Agent）去连接同一个 SSH 服务器，不额外外发任何数据；
+- 密码 / 私钥口令只保存在插件进程内存中，不写入磁盘、不打印到日志，也不通过子进程环境变量传递；
 - 传输仍通过该 SSH 服务器的会话进行，受其审计和策略约束；请只在你被允许的主机上使用。
+
+## 更新日志
+
+见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 许可证
 

@@ -32,7 +32,15 @@ export interface EngineOptions {
     host: string
     port: number
     user: string
-    password: string
+    password?: string
+    /** Auth method from the Tabby profile: password | publicKey | agent | keyboardInteractive. */
+    auth?: string | null
+    /** PEM private key content (loaded from options.privateKeys by the panel). */
+    privateKey?: string
+    /** Passphrase for the private key, if encrypted. */
+    passphrase?: string
+    /** SSH agent socket path ($SSH_AUTH_SOCK). */
+    agent?: string
     resource?: string | null
 }
 
@@ -65,10 +73,39 @@ export interface UploadResult {
     seconds: number
 }
 
+export interface RemoteStat {
+    path: string
+    exists: boolean
+    isDir: boolean
+    isSymlink: boolean
+    mode: number
+    owner: string
+    group: string
+    size: number
+}
+
+export interface PathIdentity {
+    uid: number
+    isRoot: boolean
+}
+
+export interface UsersGroups {
+    users: string[]
+    groups: string[]
+}
+
 type Phase = 'starting' | 'boot' | 'wait-select' | 'entering' | 'ready' | 'closed'
 
 function shq (s: any): string {
     return "'" + String(s).replace(/'/g, "'\\''") + "'"
+}
+/** Normalize an absolute remote path; strips trailing slashes (except '/'). */
+function normRemote (p: any): string {
+    let v = String(p ?? '').trim()
+    if (!v) { return '' }
+    v = path.posix.normalize(v)
+    if (v.length > 1) { v = v.replace(/\/+$/, '') }
+    return v
 }
 const RS = (): string => 'QFT' + crypto.randomBytes(5).toString('hex').toUpperCase()
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
@@ -118,7 +155,10 @@ export class SshTransferEngine {
     start (): void {
         if (this.started || this.closed) { return }
         this.started = true
-        if (!this.opts.password) { this.fatal(new Error('缺少密码')); return }
+        if (!this.opts.password && !this.opts.privateKey && !this.opts.agent) {
+            this.fatal(new Error('缺少认证信息（密码、私钥或 SSH Agent）'))
+            return
+        }
         this.phase = 'boot'
         const client = new Client()
         this.client = client
@@ -136,19 +176,26 @@ export class SshTransferEngine {
         client.on('error', (e: any) => { this.log('ssh error ' + ((e && e.message) || e)); this.fatal(e) })
         client.on('close', () => { if (!this.closed) { this.onStreamClose() } })
         client.on('keyboard-interactive', (_name: string, _instr: string, _lang: string, prompts: any[], finish: any) => {
-            finish(Array.isArray(prompts) ? prompts.map(() => this.opts.password) : [this.opts.password])
+            const answer = this.opts.password || this.opts.passphrase || ''
+            finish(Array.isArray(prompts) ? prompts.map(() => answer) : [answer])
         })
         this.log(`connecting ${this.opts.host}:${this.opts.port} as ${this.opts.user || ''}`)
-        client.connect({
+        const conn: any = {
             host: this.opts.host,
             port: Number(this.opts.port) || 22,
             username: this.opts.user || undefined,
-            password: this.opts.password,
             tryKeyboard: true,
             readyTimeout: 20000,
             keepaliveInterval: 15000,
             keepaliveCountMax: 3,
-        })
+        }
+        if (this.opts.privateKey) {
+            conn.privateKey = this.opts.privateKey
+            if (this.opts.passphrase) { conn.passphrase = this.opts.passphrase }
+        }
+        if (this.opts.agent) { conn.agent = this.opts.agent }
+        if (this.opts.password) { conn.password = this.opts.password }
+        client.connect(conn)
         // If neither a bastion menu nor a plain shell prompt is detected, treat the
         // session as a plain shell after a grace period; if the remote looks like a
         // menu we do not understand, fail with a clear message.
@@ -184,6 +231,20 @@ export class SshTransferEngine {
     }
 
     /**
+     * Cancel the operation currently in flight. Sends Ctrl-C to the remote shell and
+     * rejects the pending download/upload/command so the panel can recover.
+     */
+    cancel (message = '已取消'): void {
+        try { if (this.stream && !this.streamClosed) { this.stream.write('\x03') } } catch { /* ignore */ }
+        this.failPending(new Error(message))
+    }
+
+    /** Run an arbitrary shell command and return its output (used for remote tar packaging). */
+    execCommand (cmd: string, timeoutMs = 60000): Promise<string> {
+        return this.execText(cmd, timeoutMs)
+    }
+
+    /**
      * Create one or more remote directories (mkdir -p). Used by folder uploads.
      */
     async mkdirp (dirs: string[]): Promise<void> {
@@ -199,6 +260,230 @@ export class SshTransferEngine {
                 throw new Error('创建远端目录失败: ' + (out || '').trim())
             }
         }
+    }
+
+    /**
+     * Rename a file or directory inside its current parent directory.
+     * Refuses to overwrite an existing target; returns the old and new absolute paths.
+     */
+    async rename (remotePath: string, newName: string): Promise<{ oldPath: string, newPath: string }> {
+        const oldPath = String(remotePath || '').replace(/\/+$/, '')
+        const name = String(newName ?? '').trim()
+        if (!oldPath) { throw new Error('缺少要重命名的路径') }
+        if (!name) { throw new Error('新名称不能为空') }
+        if (name === '.' || name === '..') { throw new Error('名称不能是 . 或 ..') }
+        if (name.includes('/') || name.includes('\0')) { throw new Error('名称不能包含 / 或 NUL 字符') }
+        if (Buffer.byteLength(name, 'utf8') > 255) { throw new Error('名称过长（最多 255 字节）') }
+        const newPath = path.posix.join(path.posix.dirname(oldPath), name)
+        if (newPath === oldPath) { return { oldPath, newPath } }
+        const qOld = shq(oldPath)
+        const qNew = shq(newPath)
+        const out = await this.execText(
+            `if [ ! -e ${qOld} ] && [ ! -L ${qOld} ]; then echo QFT_RN_MISSING; ` +
+            `elif [ -e ${qNew} ] || [ -L ${qNew} ]; then echo QFT_RN_EXISTS; ` +
+            `elif mv -- ${qOld} ${qNew} 2>&1; then echo QFT_RN_OK; ` +
+            `else echo QFT_RN_FAIL; fi`,
+            60000,
+        )
+        if (!out.includes('QFT_RN_OK')) {
+            if (out.includes('QFT_RN_MISSING')) { throw new Error('原文件或目录不存在: ' + oldPath) }
+            if (out.includes('QFT_RN_EXISTS')) { throw new Error('目标名称已存在: ' + newPath) }
+            throw new Error('重命名失败: ' + (out || '').trim())
+        }
+        return { oldPath, newPath }
+    }
+
+    /**
+     * Create an empty file. Refuses to overwrite an existing path.
+     */
+    async createFile (remotePath: string): Promise<{ path: string }> {
+        const p = normRemote(remotePath)
+        if (!p) { throw new Error('缺少文件路径') }
+        const q = shq(p)
+        const out = await this.execText(
+            `if [ -e ${q} ] || [ -L ${q} ]; then echo QFT_CR_EXISTS; ` +
+            `elif ( : > ${q} ) 2>&1; then echo QFT_CR_OK; ` +
+            `else echo QFT_CR_FAIL; fi`,
+            60000,
+        )
+        if (out.includes('QFT_CR_EXISTS')) { throw new Error('目标名称已存在: ' + p) }
+        if (!out.includes('QFT_CR_OK')) { throw new Error('创建文件失败: ' + (out || '').trim()) }
+        return { path: p }
+    }
+
+    /**
+     * Create a single directory. Refuses to overwrite an existing path.
+     */
+    async createDirectory (remotePath: string): Promise<{ path: string }> {
+        const p = normRemote(remotePath)
+        if (!p) { throw new Error('缺少目录路径') }
+        const q = shq(p)
+        const out = await this.execText(
+            `if [ -e ${q} ] || [ -L ${q} ]; then echo QFT_CD_EXISTS; ` +
+            `elif mkdir -- ${q} 2>&1; then echo QFT_CD_OK; ` +
+            `else echo QFT_CD_FAIL; fi`,
+            60000,
+        )
+        if (out.includes('QFT_CD_EXISTS')) { throw new Error('目标名称已存在: ' + p) }
+        if (!out.includes('QFT_CD_OK')) { throw new Error('创建目录失败: ' + (out || '').trim()) }
+        return { path: p }
+    }
+
+    /**
+     * Delete a file, symlink or directory tree (rm -rf). Refuses to delete '/'.
+     */
+    async removePath (remotePath: string): Promise<{ path: string }> {
+        const p = normRemote(remotePath)
+        if (!p) { throw new Error('缺少要删除的路径') }
+        if (p === '/') { throw new Error('不能删除根目录') }
+        const out = await this.execText(`rm -rf -- ${shq(p)} 2>&1 && echo QFT_RM_OK`, 600000)
+        if (!out.includes('QFT_RM_OK')) { throw new Error('删除失败: ' + (out || '').trim()) }
+        return { path: p }
+    }
+
+    /**
+     * Copy one file/directory into destDir, keeping its basename.
+     * When overwrite is true an existing target is removed first.
+     */
+    async copyPath (srcPathIn: string, destDirIn: string, overwrite = false): Promise<{ srcPath: string, destPath: string }> {
+        return this.transferPath('copy', srcPathIn, destDirIn, overwrite)
+    }
+
+    /**
+     * Move one file/directory into destDir, keeping its basename.
+     * When overwrite is true an existing target is removed first.
+     */
+    async movePath (srcPathIn: string, destDirIn: string, overwrite = false): Promise<{ srcPath: string, destPath: string }> {
+        return this.transferPath('move', srcPathIn, destDirIn, overwrite)
+    }
+
+    private async transferPath (op: 'copy' | 'move', srcPathIn: string, destDirIn: string, overwrite: boolean): Promise<{ srcPath: string, destPath: string }> {
+        const src = normRemote(srcPathIn)
+        const destDir = normRemote(destDirIn)
+        if (!src) { throw new Error('缺少源路径') }
+        if (!destDir) { throw new Error('缺少目标目录') }
+        if (!src.startsWith('/') || !destDir.startsWith('/')) { throw new Error('路径必须是绝对路径') }
+        if (src === '/') { throw new Error('不能' + (op === 'copy' ? '复制' : '移动') + '根目录') }
+        const base = path.posix.basename(src)
+        if (!base || base === '.' || base === '..') { throw new Error('无效的源路径: ' + src) }
+        const dest = path.posix.join(destDir, base)
+        if (dest === src) { throw new Error('源路径和目标路径相同: ' + src) }
+        if (dest.startsWith(src + '/')) {
+            throw new Error('不能将文件夹' + (op === 'copy' ? '复制' : '移动') + '到其自身或子目录中: ' + dest)
+        }
+        const qSrc = shq(src)
+        const qDestDir = shq(destDir)
+        const qDest = shq(dest)
+        const run = op === 'copy' ? 'cp -a' : 'mv'
+        const label = op === 'copy' ? '复制' : '移动'
+        const tag = op === 'copy' ? 'QFT_CP' : 'QFT_MV'
+        const owBranch = overwrite
+            ? `rm -rf -- ${qDest} && ${run} -- ${qSrc} ${qDest} 2>&1 && echo ${tag}_OK || echo ${tag}_FAIL`
+            : `echo ${tag}_EXISTS`
+        const out = await this.execText(
+            `if [ ! -d ${qDestDir} ]; then echo ${tag}_NODIR; ` +
+            `elif [ ! -e ${qSrc} ] && [ ! -L ${qSrc} ]; then echo ${tag}_NOSRC; ` +
+            `elif [ -e ${qDest} ] || [ -L ${qDest} ]; then ${owBranch}; ` +
+            `else ${run} -- ${qSrc} ${qDest} 2>&1 && echo ${tag}_OK || echo ${tag}_FAIL; fi`,
+            600000,
+        )
+        if (out.includes(`${tag}_OK`)) { return { srcPath: src, destPath: dest } }
+        if (out.includes(`${tag}_NODIR`)) { throw new Error('目标目录不存在: ' + destDir) }
+        if (out.includes(`${tag}_NOSRC`)) { throw new Error('原路径不存在: ' + src) }
+        if (out.includes(`${tag}_EXISTS`)) { throw new Error('目标名称已存在: ' + dest) }
+        throw new Error(label + '失败: ' + (out || '').trim())
+    }
+
+    /**
+     * Stat a remote path. Returns exists=false when the path does not exist.
+     * `mode` is the numeric permission bits parsed from the octal stat output.
+     */
+    async statPath (remotePath: string): Promise<RemoteStat> {
+        const p = normRemote(remotePath)
+        if (!p) { throw new Error('缺少路径') }
+        const q = shq(p)
+        const out = await this.execText(
+            `if [ ! -e ${q} ] && [ ! -L ${q} ]; then echo QFT_ST_MISSING; else ` +
+            `stat -c 'QFT_ST %a|%U|%G|%s' -- ${q} 2>&1; ` +
+            `if [ -d ${q} ]; then echo QFT_ST_DIR; else echo QFT_ST_FILE; fi; ` +
+            `if [ -L ${q} ]; then echo QFT_ST_LINK; fi; fi`,
+            60000,
+        )
+        const lines = out.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+        if (lines.includes('QFT_ST_MISSING') || (!lines.some(l => l.startsWith('QFT_ST ')) && !lines.includes('QFT_ST_DIR') && !lines.includes('QFT_ST_FILE'))) {
+            if (lines.includes('QFT_ST_MISSING')) {
+                return { path: p, exists: false, isDir: false, isSymlink: false, mode: 0, owner: '', group: '', size: 0 }
+            }
+            throw new Error('读取文件信息失败: ' + (out || '').trim())
+        }
+        const stLine = lines.find(l => l.startsWith('QFT_ST '))
+        if (!stLine) { throw new Error('读取文件信息失败: ' + (out || '').trim()) }
+        const parts = stLine.slice('QFT_ST '.length).split('|')
+        const mode = parseInt(parts[0] || '0', 8)
+        return {
+            path: p,
+            exists: true,
+            isDir: lines.includes('QFT_ST_DIR'),
+            isSymlink: lines.includes('QFT_ST_LINK'),
+            mode: isNaN(mode) ? 0 : mode,
+            owner: (parts[1] || '').trim(),
+            group: (parts[2] || '').trim(),
+            size: Number(parts[3] || 0) || 0,
+        }
+    }
+
+    /** Return the current user id and whether the remote shell runs as root. */
+    async identity (): Promise<PathIdentity> {
+        const out = await this.execText('id -u', 30000)
+        const uid = parseInt(out.trim(), 10)
+        return { uid: isNaN(uid) ? -1 : uid, isRoot: uid === 0 }
+    }
+
+    /** List account and group names (for the owner/group pickers in the permission dialog). */
+    async usersGroups (): Promise<UsersGroups> {
+        const out = await this.execText(
+            `printf 'QFT_U:'; (getent passwd 2>/dev/null || cat /etc/passwd 2>/dev/null) | cut -d: -f1 | tr '\\n' ' '; echo; ` +
+            `printf 'QFT_G:'; (getent group 2>/dev/null || cat /etc/group 2>/dev/null) | cut -d: -f1 | tr '\\n' ' '; echo`,
+            60000,
+        )
+        const lines = out.split(/\r?\n/)
+        const parse = (prefix: string): string[] => {
+            const line = lines.find(l => l.startsWith(prefix))
+            if (!line) { return [] }
+            return Array.from(new Set(line.slice(prefix.length).trim().split(/\s+/).filter(Boolean)))
+        }
+        return { users: parse('QFT_U:'), groups: parse('QFT_G:') }
+    }
+
+    /** Change permission bits (octal string, 3 or 4 digits). */
+    async chmodPath (remotePath: string, modeIn: string, recursive = false): Promise<void> {
+        const p = normRemote(remotePath)
+        if (!p) { throw new Error('缺少路径') }
+        const mode = String(modeIn ?? '').trim()
+        if (!/^[0-7]{3,4}$/.test(mode)) { throw new Error('无效的权限值（应为 3–4 位八进制数）: ' + mode) }
+        const out = await this.execText(
+            `chmod ${recursive ? '-R ' : ''}-- ${mode} ${shq(p)} 2>&1 && echo QFT_CH_OK`,
+            120000,
+        )
+        if (!out.includes('QFT_CH_OK')) { throw new Error('修改权限失败: ' + (out || '').trim()) }
+    }
+
+    /** Change owner and/or group. Either owner or group may be empty. */
+    async chownPath (remotePath: string, ownerIn: string, groupIn: string, recursive = false): Promise<void> {
+        const p = normRemote(remotePath)
+        if (!p) { throw new Error('缺少路径') }
+        const owner = String(ownerIn ?? '').trim()
+        const group = String(groupIn ?? '').trim()
+        if (!owner && !group) { throw new Error('缺少新的所有者/属组') }
+        const nameOk = /^[A-Za-z0-9_.\-$]+$/
+        if (owner && !nameOk.test(owner)) { throw new Error('无效的所有者名称: ' + owner) }
+        if (group && !nameOk.test(group)) { throw new Error('无效的属组名称: ' + group) }
+        const spec = owner && group ? `${owner}:${group}` : (owner || `:${group}`)
+        const out = await this.execText(
+            `chown ${recursive ? '-R ' : ''}-- ${shq(spec)} ${shq(p)} 2>&1 && echo QFT_CHOWN_OK`,
+            120000,
+        )
+        if (!out.includes('QFT_CHOWN_OK')) { throw new Error('修改所有者/属组失败: ' + (out || '').trim()) }
     }
 
     async list (p: string): Promise<{ path: string, entries: RemoteEntry[] }> {
@@ -259,6 +544,7 @@ export class SshTransferEngine {
                 try { fileStream.destroy() } catch { /* ignore */ }
                 try { gunzip.destroy() } catch { /* ignore */ }
                 try { if (this.stream && !this.streamClosed) { this.stream.write('\x03') } } catch { /* ignore */ }
+                try { this.stream?.resume() } catch { /* ignore */ }
                 reject(err)
             }
             fileStream.on('error', fail)
@@ -274,8 +560,9 @@ export class SshTransferEngine {
                 decodedBytes += dec.length
                 const ok = gunzip.write(dec)
                 if (!ok) {
+                    this.log('download backpressure: pausing stream')
                     try { this.stream.pause() } catch { /* ignore */ }
-                    gunzip.once('drain', () => { try { this.stream.resume() } catch { /* ignore */ } })
+                    gunzip.once('drain', () => { this.log('download backpressure: resuming stream'); try { this.stream.resume() } catch { /* ignore */ } })
                 }
                 const now = Date.now()
                 if (now - lastEmit > 300 || decodedBytes >= meta.size) {
@@ -307,6 +594,9 @@ export class SshTransferEngine {
                     resolve({ localPath: dest, bytes: localSize, sha256: sha, seconds: (Date.now() - t0) / 1000 })
                 })
                 gunzip.end()
+                // If the channel was paused for backpressure, make sure it resumes once the
+                // END marker has been consumed; otherwise the next command would never be read.
+                try { this.stream?.resume() } catch { /* ignore */ }
             }
             this.pending = {
                 consume: (text: string) => {

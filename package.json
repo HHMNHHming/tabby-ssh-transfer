@@ -1,7 +1,7 @@
 {
   "name": "tabby-ssh-transfer",
-  "version": "0.4.0",
-  "description": "SSH transfer panel for Tabby: drag files or folders onto the panel to upload, click or multi-select files to download, over the SSH shell channel",
+  "version": "0.6.0",
+  "description": "SSH transfer panel for Tabby: drag files or folders onto the panel to upload, click or multi-select files to download, and right-click for rename, copy/move, delete, new file/folder, download, copy path and permissions, over the SSH shell channel",
   "keywords": [
     "tabby-plugin",
     "ssh",
@@ -11,7 +11,8 @@
   "main": "dist/index.js",
   "files": [
     "dist/index.js",
-    "THIRD_PARTY_NOTICES.md"
+    "THIRD_PARTY_NOTICES.md",
+    "CHANGELOG.md"
   ],
   "scripts": {
     "build": "webpack --config webpack/webpack.config.js",

@@ -18,14 +18,20 @@ function arg (name, def) {
 const password = process.env.TABBY_TRANSFER_PASSWORD || ''
 const host = arg('host', process.env.TABBY_TRANSFER_HOST || '')
 const user = arg('user', process.env.TABBY_TRANSFER_USER || '')
+const keyPath = arg('key', '')
+const auth = arg('auth', '')
+const privateKey = keyPath ? fs.readFileSync(keyPath, 'utf8') : ''
 const opts = {
     host,
     port: Number(arg('port', '2222')),
     user,
     password,
     resource: arg('resource', '2'),
+    privateKey: privateKey || undefined,
+    auth: auth || undefined,
+    passphrase: process.env.TABBY_TRANSFER_PASSPHRASE || undefined,
 }
-if (!password) { console.error('TABBY_TRANSFER_PASSWORD is required'); process.exit(2) }
+if (!password && !privateKey) { console.error('TABBY_TRANSFER_PASSWORD or --key is required'); process.exit(2) }
 if (!host || !user) {
     console.error('host and user are required: pass --host ... --user ... or set TABBY_TRANSFER_HOST and TABBY_TRANSFER_USER')
     process.exit(2)
@@ -68,14 +74,85 @@ async function main () {
     console.log('UPLOAD', JSON.stringify(upd))
     if (upd.sha256 !== localSha || (upd.remoteSha && upd.remoteSha !== localSha)) { throw new Error('upload sha mismatch') }
 
-    const dl = await eng.download(remotePath, testDir, 'qft-downloaded.bin')
+    // Rename coverage: collision with an existing file must be refused, then a normal rename
+    // must move the file and the old path must disappear.
+    const collisionName = 'qft-collide-' + crypto.randomBytes(4).toString('hex') + '.bin'
+    const collisionPath = '/tmp/' + collisionName
+    const collisionLocal = path.join(testDir, 'qft-collide.bin')
+    fs.writeFileSync(collisionLocal, crypto.randomBytes(4096))
+    const col = await eng.upload(collisionLocal, '/tmp', collisionName)
+    console.log('UPLOAD COLLISION TARGET', JSON.stringify(col))
+
+    async function expectFailure (p, want) {
+        try {
+            await p
+        } catch (e) {
+            if (!String(e && e.message).includes(want)) { throw e }
+            console.log('EXPECTED ERROR:', e.message)
+            return
+        }
+        throw new Error('expected failure containing: ' + want)
+    }
+    await expectFailure(eng.rename(remotePath, collisionName), '目标名称已存在')
+    await expectFailure(eng.rename(remotePath, 'bad/name'), '名称不能包含')
+
+    const renamedName = 'qft-renamed-' + crypto.randomBytes(4).toString('hex') + '.bin'
+    const rn = await eng.rename(remotePath, renamedName)
+    console.log('RENAME', JSON.stringify(rn))
+    if (rn.oldPath !== remotePath || rn.newPath !== '/tmp/' + renamedName) { throw new Error('rename result paths wrong') }
+    await expectFailure(eng.rename(remotePath, 'whatever.bin'), '原文件或目录不存在')
+
+    const dl = await eng.download(rn.newPath, testDir, 'qft-downloaded.bin')
     console.log('DOWNLOAD', JSON.stringify(dl))
     const downSha = crypto.createHash('sha256').update(fs.readFileSync(dl.localPath)).digest('hex')
     if (downSha !== localSha) { throw new Error('download sha mismatch') }
     if (dl.bytes !== size) { throw new Error(`download size mismatch ${dl.bytes} != ${size}`) }
     console.log('SHA MATCH', localSha)
 
-    try { await eng.execText(`rm -f -- ${JSON.stringify(remotePath)}`) } catch (e) { console.error('remote cleanup failed:', e.message) }
+    if (process.argv.includes('--context')) {
+        const base = arg('base', '/tmp/qft-dctx-' + crypto.randomBytes(4).toString('hex'))
+        await eng.createDirectory(base)
+        let cs = await eng.statPath(base)
+        console.log('CTX STAT DIR', JSON.stringify(cs))
+        if (!cs.exists || !cs.isDir) { throw new Error('ctx stat dir failed') }
+        const f = base + '/a.txt'
+        await eng.createFile(f)
+        await expectFailure(eng.createFile(f), '目标名称已存在')
+        await eng.chmodPath(f, '640')
+        cs = await eng.statPath(f)
+        console.log('CTX STAT FILE', JSON.stringify(cs))
+        if (cs.mode !== 0o640) { throw new Error('ctx chmod failed: ' + cs.mode.toString(8)) }
+        await expectFailure(eng.chmodPath(f, '999'), '无效的权限值')
+        const id = await eng.identity()
+        console.log('CTX IDENTITY', JSON.stringify(id))
+        const ug = await eng.usersGroups()
+        console.log('CTX USERS/GROUPS', JSON.stringify({ users: ug.users.length, groups: ug.groups.length }))
+        const d2 = base + '/d2'
+        const d3 = base + '/d3'
+        await eng.createDirectory(d2)
+        await eng.createDirectory(d3)
+        await eng.copyPath(f, d2)
+        await expectFailure(eng.copyPath(f, d2), '目标名称已存在')
+        await eng.copyPath(f, d2, true)
+        const moved = await eng.movePath(d2 + '/a.txt', d3)
+        console.log('CTX MOVED', JSON.stringify(moved))
+        cs = await eng.statPath(d2 + '/a.txt')
+        if (cs.exists) { throw new Error('ctx move left source') }
+        cs = await eng.statPath(d3 + '/a.txt')
+        if (!cs.exists) { throw new Error('ctx move target missing') }
+        const ex = await eng.execCommand('echo QFT_EXEC_OK')
+        if (!String(ex).includes('QFT_EXEC_OK')) { throw new Error('ctx exec failed: ' + ex) }
+        await expectFailure(eng.movePath(base + '/missing.txt', d3), '原路径不存在')
+        await expectFailure(eng.copyPath(base + '/nope', base + '/no-such-dir'), '目标目录不存在')
+        await eng.removePath(base)
+        cs = await eng.statPath(base)
+        if (cs.exists) { throw new Error('ctx remove failed') }
+        console.log('CTX OK')
+    }
+
+    for (const p of [remotePath, rn.newPath, collisionPath]) {
+        try { await eng.execText(`rm -f -- ${JSON.stringify(p)}`) } catch (e) { console.error('remote cleanup failed:', e.message) }
+    }
     console.log('HARNESS OK')
 }
 

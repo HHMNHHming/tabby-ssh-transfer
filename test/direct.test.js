@@ -20,6 +20,15 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qft-mock-'))
 fs.mkdirSync(path.join(root, 'subdir'))
 fs.writeFileSync(path.join(root, 'hello.txt'), 'hello from mock ssh server\n')
 fs.writeFileSync(path.join(root, 'subdir', 'nested.txt'), 'nested\n')
+const clientKeyPath = path.join(root, 'client-key.pem')
+{
+    const kp = crypto.generateKeyPairSync('rsa', {
+        modulusLength: 2048,
+        privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
+        publicKeyEncoding: { type: 'spki', format: 'pem' },
+    })
+    fs.writeFileSync(clientKeyPath, kp.privateKey)
+}
 
 const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex')
 
@@ -40,6 +49,72 @@ function listDir (dir) {
     return { pwd, b64: Buffer.from(recs.join(''), 'utf8').toString('base64') }
 }
 
+function existsP (p) { try { fs.lstatSync(p); return true } catch { return false } }
+function chmodTree (p, mode, recursive) {
+    fs.chmodSync(p, mode)
+    if (recursive && fs.lstatSync(p).isDirectory()) {
+        for (const n of fs.readdirSync(p)) { chmodTree(path.join(p, n), mode, true) }
+    }
+}
+function runExtended (inner) {
+    let m = inner.match(/^if \[ ! -e '([^']*)' \] && \[ ! -L '([^']*)' \]; then echo QFT_ST_MISSING; else stat -c 'QFT_ST %a\|%U\|%G\|%s' -- '([^']*)' 2>&1; if \[ -d '([^']*)' \]; then echo QFT_ST_DIR; else echo QFT_ST_FILE; fi; if \[ -L '([^']*)' \]; then echo QFT_ST_LINK; fi; fi$/)
+    if (m) {
+        const p = m[1]
+        if (!existsP(p)) { return 'QFT_ST_MISSING' }
+        const st = fs.lstatSync(p)
+        let out = `QFT_ST ${(st.mode & 0o7777).toString(8)}|mock|mock|${st.size}\r\n`
+        out += st.isDirectory() ? 'QFT_ST_DIR\r\n' : 'QFT_ST_FILE\r\n'
+        if (st.isSymbolicLink()) { out += 'QFT_ST_LINK\r\n' }
+        return out
+    }
+    m = inner.match(/^if \[ -e '([^']*)' \] \|\| \[ -L '([^']*)' \]; then echo QFT_CR_EXISTS; elif \( : > '([^']*)' \) 2>&1; then echo QFT_CR_OK; else echo QFT_CR_FAIL; fi$/)
+    if (m) {
+        const p = m[1]
+        if (existsP(p)) { return 'QFT_CR_EXISTS' }
+        try { fs.writeFileSync(p, ''); return 'QFT_CR_OK' } catch { return 'QFT_CR_FAIL' }
+    }
+    m = inner.match(/^if \[ -e '([^']*)' \] \|\| \[ -L '([^']*)' \]; then echo QFT_CD_EXISTS; elif mkdir -- '([^']*)' 2>&1; then echo QFT_CD_OK; else echo QFT_CD_FAIL; fi$/)
+    if (m) {
+        const p = m[1]
+        if (existsP(p)) { return 'QFT_CD_EXISTS' }
+        try { fs.mkdirSync(p); return 'QFT_CD_OK' } catch { return 'QFT_CD_FAIL' }
+    }
+    m = inner.match(/^rm -rf -- '([^']*)' 2>&1 && echo QFT_RM_OK$/)
+    if (m) {
+        try { fs.rmSync(m[1], { recursive: true, force: true }); return 'QFT_RM_OK' } catch (e) { return 'rm: ' + e.message }
+    }
+    m = inner.match(/^if \[ ! -d '([^']*)' \]; then echo (QFT_(?:CP|MV))_NODIR; elif \[ ! -e '([^']*)' \] && \[ ! -L '([^']*)' \]; then echo \2_NOSRC; elif \[ -e '([^']*)' \] \|\| \[ -L '([^']*)' \]; then ([\s\S]*?); else (?:cp -a|mv) -- '([^']*)' '([^']*)' 2>&1 && echo \2_OK \|\| echo \2_FAIL; fi$/)
+    if (m) {
+        const destDir = m[1]
+        const tag = m[2]
+        const src = m[3]
+        const dest = m[6]
+        const overwriteBranch = m[7]
+        const op = tag === 'QFT_CP' ? 'copy' : 'move'
+        if (!fs.existsSync(destDir) || !fs.statSync(destDir).isDirectory()) { return `${tag}_NODIR` }
+        if (!existsP(src)) { return `${tag}_NOSRC` }
+        if (existsP(dest)) {
+            if (!overwriteBranch || overwriteBranch.includes(`${tag}_EXISTS`)) { return `${tag}_EXISTS` }
+            fs.rmSync(dest, { recursive: true, force: true })
+        }
+        try {
+            if (op === 'copy') { fs.cpSync(src, dest, { recursive: true }) } else { fs.renameSync(src, dest) }
+            return `${tag}_OK`
+        } catch (e) { return `${tag}_FAIL\r\n` + e.message }
+    }
+    m = inner.match(/^chmod (-R )?-- ([0-7]{3,4}) '([^']*)' 2>&1 && echo QFT_CH_OK$/)
+    if (m) {
+        try { chmodTree(m[3], parseInt(m[2], 8), !!m[1]); return 'QFT_CH_OK' } catch (e) { return 'chmod: ' + e.message }
+    }
+    m = inner.match(/^chown (-R )?-- '([^']*)' '([^']*)' 2>&1 && echo QFT_CHOWN_OK$/)
+    if (m) { return 'QFT_CHOWN_OK' }
+    if (inner === 'id -u') { return '0' }
+    if (inner.startsWith("printf 'QFT_U:'")) { return 'QFT_U:root mock \r\nQFT_G:root wheel \r\n' }
+    m = inner.match(/^echo (.+)$/)
+    if (m) { return m[1].replace(/^['"]|['"]$/g, '') }
+    return null
+}
+
 function makeServer () {
     const { privateKey } = crypto.generateKeyPairSync('rsa', {
         modulusLength: 2048,
@@ -48,7 +123,7 @@ function makeServer () {
     })
     return new Server({ hostKeys: [privateKey] }, (client) => {
         client.on('authentication', (ctx) => {
-            if (ctx.method === 'password' && ctx.username === 'mock' && ctx.password === 'mockpass') { ctx.accept() } else { ctx.reject() }
+            if ((ctx.method === 'password' && ctx.username === 'mock' && ctx.password === 'mockpass') || (ctx.method === 'publickey' && ctx.username === 'mock')) { ctx.accept() } else { ctx.reject() }
         })
         client.on('ready', () => {
             client.on('session', (accept) => {
@@ -62,10 +137,12 @@ function makeServer () {
                     const prompt = () => { try { stream.write('mock@localhost:' + cwd.replace(root, '~') + '$ ') } catch { /* ignore */ } }
                     prompt()
                     const run = (line) => {
+                        if (process.env.QFT_DEBUG) { console.error('[mock] line:', JSON.stringify(line)) }
                         const m = line.match(/^M=([A-Za-z0-9]+); echo \$\{M\}_B; ([\s\S]*); echo \$\{M\}_E$/)
                         if (m) {
                             const M = m[1]
                             const inner = m[2]
+                            if (process.env.QFT_DEBUG) { console.error('[mock] inner:', JSON.stringify(inner)) }
                             let out = ''
                             if (inner === 'pwd') {
                                 out = cwd
@@ -82,6 +159,27 @@ function makeServer () {
                                             out = `${buf.length}\n${sha256(buf)}  ${mm[1]}`
                                         } catch (e) {
                                             out = `stat: cannot stat '${mm[1]}': No such file or directory`
+                                        }
+                                    } else {
+                                        const rm = inner.match(/^if \[ ! -e '([^']*)' \] && \[ ! -L '([^']*)' \]; then echo QFT_RN_MISSING; elif \[ -e '([^']*)' \] \|\| \[ -L '([^']*)' \]; then echo QFT_RN_EXISTS; elif mv -- '([^']*)' '([^']*)' 2>&1; then echo QFT_RN_OK; else echo QFT_RN_FAIL; fi$/)
+                                        if (rm) {
+                                            const oldP = rm[1]
+                                            const newP = rm[6]
+                                            let oldExists = false
+                                            let newExists = false
+                                            try { fs.lstatSync(oldP); oldExists = true } catch { /* missing */ }
+                                            try { fs.lstatSync(newP); newExists = true } catch { /* missing */ }
+                                            if (!oldExists) { out = 'QFT_RN_MISSING' } else if (newExists) { out = 'QFT_RN_EXISTS' } else {
+                                                try { fs.renameSync(oldP, newP); out = 'QFT_RN_OK' } catch (e) { out = 'QFT_RN_FAIL\n' + e.message }
+                                            }
+                                        } else {
+                                            const rf = inner.match(/^rm -f -- "([^"]*)"$/)
+                                            if (rf) {
+                                                try { fs.rmSync(rf[1], { force: true }) } catch { /* ignore */ }
+                                            } else {
+                                                const ext = runExtended(inner)
+                                                if (ext !== null) { out = ext }
+                                            }
                                         }
                                     }
                                 }
@@ -157,14 +255,23 @@ function makeServer () {
 const server = makeServer()
 server.listen(PORT, '127.0.0.1', () => {
     console.log(`mock ssh server listening on 127.0.0.1:${PORT}, root=${root}`)
-    const child = spawn(process.execPath, [path.join(__dirname, 'engine.harness.js'), '--host', '127.0.0.1', '--port', String(PORT), '--user', 'mock', '--resource', '2', '--size', String(1024 * 1024)], {
-        stdio: 'inherit',
-        env: { ...process.env, TABBY_TRANSFER_PASSWORD: 'mockpass' },
-    })
-    child.on('exit', (code) => {
+    const finish = (code) => {
         console.log('harness exit code:', code)
         try { server.close() } catch { /* ignore */ }
         try { fs.rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ }
         process.exit(code === 0 ? 0 : 1)
+    }
+    const child = spawn(process.execPath, [path.join(__dirname, 'engine.harness.js'), '--host', '127.0.0.1', '--port', String(PORT), '--user', 'mock', '--resource', '2', '--size', String(1024 * 1024), '--context', '--base', path.join(root, 'ctx')], {
+        stdio: 'inherit',
+        env: { ...process.env, TABBY_TRANSFER_PASSWORD: 'mockpass' },
+    })
+    child.on('exit', (code) => {
+        if (code !== 0) { finish(code); return }
+        console.log('--- password auth harness passed; running private key auth harness ---')
+        const second = spawn(process.execPath, [path.join(__dirname, 'engine.harness.js'), '--host', '127.0.0.1', '--port', String(PORT), '--user', 'mock', '--resource', '2', '--size', String(65536), '--key', clientKeyPath, '--auth', 'publicKey'], {
+            stdio: 'inherit',
+            env: { ...process.env, TABBY_TRANSFER_PASSWORD: '' },
+        })
+        second.on('exit', (code2) => { finish(code2) })
     })
 })

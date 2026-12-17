@@ -63,6 +63,11 @@ export class EngineClient {
         return run
     }
 
+    /** Cancel the currently running operation; the waiting request rejects with '已取消'. */
+    cancel (message?: string): void {
+        try { this.engine?.cancel(message) } catch { /* ignore */ }
+    }
+
     destroy (): void {
         if (this.destroyed) { return }
         this.destroyed = true
@@ -82,6 +87,30 @@ export class EngineClient {
                 return eng.upload(payload.localPath, payload.remoteDir, payload.remoteName)
             case 'mkdirp':
                 return eng.mkdirp(payload.paths || (payload.path ? [payload.path] : [])).then(() => ({ ok: true }))
+            case 'rename':
+                return eng.rename(payload.path, payload.newName)
+            case 'createFile':
+                return eng.createFile(payload.path)
+            case 'createDir':
+                return eng.createDirectory(payload.path)
+            case 'remove':
+                return eng.removePath(payload.path)
+            case 'copy':
+                return eng.copyPath(payload.src, payload.destDir, !!payload.overwrite)
+            case 'move':
+                return eng.movePath(payload.src, payload.destDir, !!payload.overwrite)
+            case 'stat':
+                return eng.statPath(payload.path)
+            case 'identity':
+                return eng.identity()
+            case 'usersGroups':
+                return eng.usersGroups()
+            case 'chmod':
+                return eng.chmodPath(payload.path, payload.mode, !!payload.recursive)
+            case 'chown':
+                return eng.chownPath(payload.path, payload.owner, payload.group, !!payload.recursive)
+            case 'exec':
+                return eng.execCommand(String(payload.cmd || ''), Number(payload.timeoutMs) || 60000)
             case 'home':
                 return Promise.resolve({ home: eng.getHome() })
             case 'ping':

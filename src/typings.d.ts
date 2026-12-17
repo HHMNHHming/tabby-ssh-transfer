@@ -32,6 +32,7 @@ declare module 'tabby-core' {
 declare module 'tabby-ssh' {
     export class PasswordStorageService {
         loadPassword(profile: any, username?: string): Promise<string|null>
+        loadPrivateKeyPassword(id: string): Promise<string|null>
     }
 }
 

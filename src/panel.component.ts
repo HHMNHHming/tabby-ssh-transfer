@@ -1,6 +1,8 @@
-import { ChangeDetectorRef, Component, EventEmitter, Inject, NgZone, OnDestroy, OnInit, Output } from '@angular/core'
+import { ChangeDetectorRef, Component, ElementRef, EventEmitter, HostListener, Inject, NgZone, OnDestroy, OnInit, Output } from '@angular/core'
 import { AppService, ConfigService, LogService } from 'tabby-core'
 import { PasswordStorageService } from 'tabby-ssh'
+import * as cp from 'child_process'
+import * as crypto from 'crypto'
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
@@ -11,6 +13,24 @@ interface Entry {
     size: number
     mtime: number
     name: string
+}
+
+interface UploadFile {
+    localPath: string
+    relativePath: string
+    size: number
+}
+
+interface PlannedUpload {
+    localPath: string
+    relPath: string
+    remoteDir: string
+    remoteName: string
+    size: number
+}
+
+function shellQuote (s: any): string {
+    return "'" + String(s).replace(/'/g, "'\\''") + "'"
 }
 
 function errMsg (e: any): string {
@@ -28,6 +48,14 @@ function joinRemote (dir: string, name: string): string {
     if (!dir) { return name }
     if (dir === '/') { return '/' + name }
     return dir.replace(/\/+$/, '') + '/' + name
+}
+
+function uniqueLocalDir (dir: string, name: string): string {
+    let cand = path.join(dir, name)
+    for (let i = 1; fs.existsSync(cand); i++) {
+        cand = path.join(dir, `${name} (${i})`)
+    }
+    return cand
 }
 
 @Component({
@@ -67,9 +95,9 @@ function joinRemote (dir: string, name: string): string {
         </div>
 
         <div class="st-bar" *ngIf="resourceOptions.length">
-            <select class="st-select" [disabled]="busy || switching" [value]="resource" (change)="onResourceChange($event)">
-                <option *ngIf="!resource" value="">选择资源...</option>
-                <option *ngFor="let r of resourceOptions" [value]="r.index">{{r.index}} · {{r.name}} ({{r.ip}})</option>
+            <select class="st-select" [disabled]="busy || switching" (change)="onResourceChange($event)">
+                <option *ngIf="!resource" value="" [selected]="!resource">选择资源...</option>
+                <option *ngFor="let r of resourceOptions" [value]="r.index" [selected]="r.index === resource">{{r.index}} · {{r.name}} ({{r.ip}})</option>
             </select>
         </div>
 
@@ -85,14 +113,16 @@ function joinRemote (dir: string, name: string): string {
                    placeholder="远端路径，回车跳转" spellcheck="false">
         </div>
 
-        <div class="st-list">
-            <div class="st-row st-up" *ngIf="connected && cwd && cwd !== '/' && !loading" (click)="goUp()">
+        <div class="st-list" (contextmenu)="onBlankContextMenu($event)">
+            <div class="st-row st-up" *ngIf="connected && cwd && cwd !== '/' && !loading" (click)="goUp()"
+                 (contextmenu)="$event.preventDefault(); $event.stopPropagation()">
                 <i class="fas st-check" *ngIf="multiSelect"></i>
                 <i class="fas fa-level-up-alt"></i><span class="st-name">..</span>
             </div>
             <div class="st-row" *ngFor="let e of entries" (click)="onEntryClick(e)"
+                 (contextmenu)="onRowContextMenu($event, e)"
                  [class.st-selected]="multiSelect && isSelected(e)"
-                 [title]="e.type === 'd' ? '点击进入目录' : (multiSelect ? '点击选择/取消选择' : '点击下载到本地 ' + (cfg().downloadDir || '~/Downloads'))">
+                 [title]="e.type === 'd' ? '点击进入目录，右键更多操作' : (multiSelect ? '点击选择/取消选择，右键更多操作' : '点击下载到本地 ' + (cfg().downloadDir || '~/Downloads') + '，右键更多操作')">
                 <i class="fas st-check" *ngIf="multiSelect && e.type !== 'd'" [ngClass]="isSelected(e) ? 'fa-check-square' : 'fa-square'"></i>
                 <i class="fas st-check" *ngIf="multiSelect && e.type === 'd'"></i>
                 <i class="fas" [ngClass]="e.type === 'd' ? 'fa-folder' : 'fa-file'"></i>
@@ -122,9 +152,15 @@ function joinRemote (dir: string, name: string): string {
         <div class="st-foot">
             <div class="st-progress" *ngIf="progress">
                 <div class="st-progress-label">
-                    {{progress.phase === 'upload' ? '上传' : '下载'}} <span *ngIf="progress.count && progress.count > 1">({{progress.index}}/{{progress.count}})</span> {{progress.name}}
-                    <span *ngIf="progress.total">{{percent()}}% ({{formatSize(progress.bytes)}} / {{formatSize(progress.total)}})</span>
-                    <span *ngIf="!progress.total">{{formatSize(progress.bytes)}}</span>
+                    {{progressLabel(progress.phase)}} <span *ngIf="progress.count && progress.count > 1">({{progress.index}}/{{progress.count}})</span> {{progress.name}}
+                    <span *ngIf="progress.phase === 'upload' || progress.phase === 'download'">
+                        <span *ngIf="progress.total">{{percent()}}% ({{formatSize(progress.bytes)}} / {{formatSize(progress.total)}})</span>
+                        <span *ngIf="!progress.total">{{formatSize(progress.bytes)}}</span>
+                    </span>
+                    <span *ngIf="progress.phase !== 'upload' && progress.phase !== 'download' && progress.count">{{percent()}}%</span>
+                    <span class="st-progress-actions" *ngIf="busy">
+                        <button class="st-text-btn st-cancel-btn" [disabled]="cancelRequested" (click)="cancelTask()">{{cancelRequested ? '正在取消...' : '取消'}}</button>
+                    </span>
                 </div>
                 <div class="st-progress-track">
                     <div class="st-progress-bar" [style.width.%]="percent()"></div>
@@ -137,7 +173,7 @@ function joinRemote (dir: string, name: string): string {
             <div class="st-status st-err" *ngIf="opError">{{opError}}</div>
             <div class="st-status" *ngIf="lastMessage">{{lastMessage}}</div>
             <div class="st-hint" *ngIf="connected">
-                点击文件下载到 {{cfg().downloadDir || '~/Downloads'}} · 拖拽本地文件或文件夹到此处上传到 {{cwd || '/'}} · 「多选」可批量下载
+                点击文件下载到 {{cfg().downloadDir || '~/Downloads'}} · 右键文件/文件夹有更多操作 · 拖拽本地文件或文件夹到此处上传到 {{cwd || '/'}} · 「多选」可批量下载
             </div>
             <div class="st-hint" *ngIf="status === 'error'">
                 <button class="st-link" (click)="reconnect()">重试连接</button>
@@ -147,6 +183,202 @@ function joinRemote (dir: string, name: string): string {
 
         <div class="st-drop-hint" *ngIf="dragging">
             <div><i class="fas fa-cloud-upload-alt"></i><br>松开鼠标上传到 {{cwd || '/'}}</div>
+        </div>
+    </div>
+
+    <!-- right-click menu -->
+    <div class="st-menu-backdrop" *ngIf="contextMenu" (click)="closeContextMenu()" (contextmenu)="$event.preventDefault(); closeContextMenu()"></div>
+    <div class="st-ctx" *ngIf="contextMenu" [style.left.px]="contextMenu.x" [style.top.px]="contextMenu.y" (click)="$event.stopPropagation()" (contextmenu)="$event.preventDefault()">
+        <div class="st-ctx-title">{{contextMenu.entry ? contextMenu.entry.name : cwd}}</div>
+        <ng-container *ngIf="contextMenu.entry as e">
+            <button class="st-ctx-item" *ngIf="e.type !== 'd'" (click)="downloadFromMenu()"><i class="fas fa-download"></i> 下载</button>
+            <button class="st-ctx-item" *ngIf="e.type === 'd'" (click)="downloadFolderFromMenu()"><i class="fas fa-download"></i> 下载文件夹</button>
+            <button class="st-ctx-item" (click)="openInputDialogFromMenu('newFile')"><i class="fas fa-file"></i> 新建文件…</button>
+            <button class="st-ctx-item" (click)="openInputDialogFromMenu('newDir')"><i class="fas fa-folder-plus"></i> 新建文件夹…</button>
+            <button class="st-ctx-item" title="F2" (click)="startRenameFromMenu()"><i class="fas fa-pen"></i> 重命名…</button>
+            <button class="st-ctx-item" (click)="openCopyMoveFromMenu()"><i class="fas fa-clone"></i> 复制 / 移动…</button>
+            <button class="st-ctx-item" (click)="copyPathFromMenu()"><i class="fas fa-copy"></i> 复制路径</button>
+            <button class="st-ctx-item" (click)="openPermissionsFromMenu()"><i class="fas fa-key"></i> 权限…</button>
+            <div class="st-ctx-sep"></div>
+            <button class="st-ctx-item st-ctx-danger" title="Delete" (click)="deleteFromMenu()"><i class="fas fa-trash-alt"></i> 删除</button>
+        </ng-container>
+        <ng-container *ngIf="!contextMenu.entry">
+            <button class="st-ctx-item" (click)="openInputDialogFromMenu('newFile')"><i class="fas fa-file"></i> 新建文件…</button>
+            <button class="st-ctx-item" (click)="openInputDialogFromMenu('newDir')"><i class="fas fa-folder"></i> 新建文件夹…</button>
+            <button class="st-ctx-item" (click)="copyPathFromMenu()"><i class="fas fa-copy"></i> 复制路径</button>
+            <button class="st-ctx-item" (click)="openPermissionsFromMenu()"><i class="fas fa-key"></i> 权限…</button>
+        </ng-container>
+    </div>
+
+    <!-- rename dialog -->
+    <div class="st-modal-backdrop" *ngIf="renameTarget" (click)="cancelRename()">
+        <div class="st-dialog" (click)="$event.stopPropagation()">
+            <div class="st-dialog-title"><i class="fas fa-pen"></i> 重命名{{renameTarget.type === 'd' ? '文件夹' : '文件'}}</div>
+            <div class="st-dialog-file">当前名称：{{renameTarget.name}}</div>
+            <input class="st-input st-rename-input" [value]="renameValue" (input)="onRenameInput($event)"
+                   (keydown.enter)="commitRename()" (keydown.escape)="cancelRename()"
+                   spellcheck="false" autocomplete="off" placeholder="输入新的名称">
+            <div class="st-status st-err" *ngIf="renameError">{{renameError}}</div>
+            <div class="st-dialog-actions">
+                <button class="st-btn" [disabled]="renaming" (click)="cancelRename()">取消</button>
+                <button class="st-btn st-primary" [disabled]="renaming || !renameValue.trim()" (click)="commitRename()">{{renaming ? '正在重命名...' : '重命名'}}</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- create file / directory / copy-move dialog -->
+    <div class="st-modal-backdrop" *ngIf="inputDialog" (click)="cancelInputDialog()">
+        <div class="st-dialog" (click)="$event.stopPropagation()">
+            <div class="st-dialog-title"><i class="fas" [ngClass]="inputDialog.mode === 'newDir' ? 'fa-folder-plus' : (inputDialog.mode === 'copyMove' ? 'fa-clone' : 'fa-file')"></i> {{inputDialog.title}}</div>
+            <div class="st-dialog-file">{{inputDialog.hint}}</div>
+            <div class="st-dialog-inputrow">
+                <input class="st-input st-dialog-input" [value]="inputDialog.value" (input)="onInputDialogInput($event)"
+                       (keydown.enter)="inputDialog.mode === 'copyMove' ? prepareCopyMove('copy') : submitInputDialog()"
+                       (keydown.escape)="cancelInputDialog()"
+                       spellcheck="false" autocomplete="off" [placeholder]="inputDialog.mode === 'copyMove' ? '目标目录（绝对路径）' : '输入名称'">
+                <button class="st-btn" *ngIf="inputDialog.mode === 'copyMove'" [disabled]="inputDialog.busy || !connected || busy" (click)="openDirPicker()" title="浏览远端目录"><i class="fas fa-folder-open"></i> 浏览…</button>
+            </div>
+            <div class="st-status st-err" *ngIf="inputDialog.error">{{inputDialog.error}}</div>
+            <div class="st-dialog-actions">
+                <button class="st-btn" [disabled]="inputDialog.busy" (click)="cancelInputDialog()">取消</button>
+                <ng-container *ngIf="inputDialog.mode === 'copyMove'; else singleSubmit">
+                    <button class="st-btn st-primary" [disabled]="inputDialog.busy || !inputDialog.value.trim()" (click)="prepareCopyMove('copy')">{{inputDialog.busy ? '处理中...' : '复制'}}</button>
+                    <button class="st-btn st-primary" [disabled]="inputDialog.busy || !inputDialog.value.trim()" (click)="prepareCopyMove('move')">{{inputDialog.busy ? '处理中...' : '移动'}}</button>
+                </ng-container>
+                <ng-template #singleSubmit>
+                    <button class="st-btn st-primary" [disabled]="inputDialog.busy || !inputDialog.value.trim()" (click)="submitInputDialog()">{{inputDialog.busy ? '处理中...' : '创建'}}</button>
+                </ng-template>
+            </div>
+        </div>
+    </div>
+
+    <!-- delete confirmation dialog -->
+    <div class="st-modal-backdrop" *ngIf="deleteDialog" (click)="cancelDelete()">
+        <div class="st-dialog" (click)="$event.stopPropagation()">
+            <div class="st-dialog-title st-danger-text"><i class="fas fa-trash-alt"></i> 删除 {{deleteDialog.items.length}} 项</div>
+            <div class="st-dialog-list">
+                <div class="st-dialog-item" *ngFor="let it of deleteDialog.items">
+                    <i class="fas" [ngClass]="it.type === 'd' ? 'fa-folder' : 'fa-file'"></i> {{it.name}}
+                </div>
+            </div>
+            <div class="st-dialog-warn" *ngIf="deleteDialog.hasFolder"><i class="fas fa-exclamation-triangle"></i> 包含文件夹：文件夹及其中所有内容会被永久删除，无法恢复。</div>
+            <div class="st-dialog-file">位置：{{cwd}}</div>
+            <div class="st-status st-err" *ngIf="deleteDialog.error">{{deleteDialog.error}}</div>
+            <div class="st-dialog-actions">
+                <button class="st-btn" [disabled]="deleteDialog.busy" (click)="cancelDelete()">取消</button>
+                <button class="st-btn st-danger" [disabled]="deleteDialog.busy" (click)="confirmDelete()">{{deleteDialog.busy ? '正在删除...' : '删除'}}</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- copy/move conflict dialog -->
+    <div class="st-modal-backdrop" *ngIf="conflictDialog" (click)="cancelConflict()">
+        <div class="st-dialog" (click)="$event.stopPropagation()">
+            <div class="st-dialog-title"><i class="fas fa-exclamation-triangle"></i> 目标已存在</div>
+            <div class="st-dialog-file">目标目录：{{conflictDialog.destDir}}</div>
+            <div class="st-dialog-file">以下 {{conflictDialog.conflicts.length}} 项已存在：</div>
+            <div class="st-dialog-list">
+                <div class="st-dialog-item" *ngFor="let n of conflictDialog.conflicts">{{n}}</div>
+            </div>
+            <div class="st-dialog-warn">覆盖会先删除目标目录中同名的文件/文件夹。</div>
+            <div class="st-status st-err" *ngIf="conflictDialog.error">{{conflictDialog.error}}</div>
+            <div class="st-dialog-actions">
+                <button class="st-btn" [disabled]="conflictDialog.busy" (click)="cancelConflict()">取消</button>
+                <button class="st-btn" [disabled]="conflictDialog.busy || !conflictDialog.nonConflicts.length" (click)="resolveConflicts('skip')">跳过冲突项</button>
+                <button class="st-btn st-danger" [disabled]="conflictDialog.busy" (click)="resolveConflicts('overwrite')">覆盖</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- upload conflict dialog -->
+    <div class="st-modal-backdrop" *ngIf="uploadConflictDialog" (click)="cancelUploadConflicts()">
+        <div class="st-dialog" (click)="$event.stopPropagation()">
+            <div class="st-dialog-title"><i class="fas fa-exclamation-triangle"></i> 目标已存在</div>
+            <div class="st-dialog-file">目标目录：{{uploadConflictDialog.destDir}}</div>
+            <div class="st-dialog-file">以下 {{uploadConflictDialog.conflicts.length}} 个文件已存在：</div>
+            <div class="st-dialog-list">
+                <div class="st-dialog-item" *ngFor="let c of uploadConflictDialog.conflicts">{{c.remoteName}}（{{formatSize(c.size)}}）</div>
+            </div>
+            <div class="st-dialog-warn">覆盖会替换目标位置中同名的文件。</div>
+            <div class="st-status st-err" *ngIf="uploadConflictDialog.error">{{uploadConflictDialog.error}}</div>
+            <div class="st-dialog-actions">
+                <button class="st-btn" [disabled]="uploadConflictDialog.busy" (click)="cancelUploadConflicts()">取消</button>
+                <button class="st-btn" [disabled]="uploadConflictDialog.busy || !uploadConflictDialog.nonConflicts.length" (click)="resolveUploadConflicts('skip')">跳过冲突</button>
+                <button class="st-btn" [disabled]="uploadConflictDialog.busy" (click)="resolveUploadConflicts('rename')">自动重命名</button>
+                <button class="st-btn st-danger" [disabled]="uploadConflictDialog.busy" (click)="resolveUploadConflicts('overwrite')">覆盖</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- remote directory picker -->
+    <div class="st-modal-backdrop" *ngIf="dirPicker" (click)="cancelDirPicker()">
+        <div class="st-dialog" (click)="$event.stopPropagation()">
+            <div class="st-dialog-title"><i class="fas fa-folder-open"></i> 选择目标目录</div>
+            <div class="st-path">
+                <button class="st-btn" [disabled]="dirPicker.loading || dirPicker.path === '/'" (click)="dirPickerUp()" title="上级目录"><i class="fas fa-level-up-alt"></i></button>
+                <input class="st-input" [value]="dirPicker.path" readonly spellcheck="false">
+            </div>
+            <div class="st-dialog-list st-dir-list">
+                <div class="st-dialog-item" *ngIf="dirPicker.loading"><i class="fas fa-spinner fa-spin"></i> 读取中...</div>
+                <div class="st-dialog-item st-dir-item" *ngFor="let d of dirPicker.entries" (click)="dirPickerEnter(d.name)" title="进入目录"><i class="fas fa-folder"></i> {{d.name}}</div>
+                <div class="st-dialog-item" *ngIf="!dirPicker.loading && !dirPicker.entries.length">（没有子目录）</div>
+            </div>
+            <div class="st-status st-err" *ngIf="dirPicker.error">{{dirPicker.error}}</div>
+            <div class="st-dialog-actions">
+                <button class="st-btn" (click)="cancelDirPicker()">取消</button>
+                <button class="st-btn st-primary" [disabled]="dirPicker.loading" (click)="chooseDirPicker()">选择当前目录</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- permissions dialog -->
+    <div class="st-modal-backdrop" *ngIf="permDialog" (click)="cancelPermissions()">
+        <div class="st-dialog st-dialog-wide" (click)="$event.stopPropagation()">
+            <div class="st-dialog-title"><i class="fas fa-key"></i> 权限 <span class="st-dialog-count">（{{permDialog.targets.length}} 项）</span></div>
+            <div class="st-dialog-list st-dialog-targets">
+                <div class="st-dialog-item" *ngFor="let t of permDialog.targets"><i class="fas" [ngClass]="t.isDir ? 'fa-folder' : 'fa-file'"></i> {{t.name}}</div>
+            </div>
+            <div class="st-perm-row">
+                <span class="st-perm-label">权限</span>
+                <input class="st-input st-octal-input" [value]="permDialog.octal" (input)="onPermOctalInput($event)" spellcheck="false" autocomplete="off" title="八进制权限（3–4 位，例如 755、4755）">
+                <span class="st-dialog-file">3–4 位八进制（如 755、4755）</span>
+            </div>
+            <table class="st-perm-grid">
+                <tr>
+                    <th></th>
+                    <th *ngFor="let b of permBits">{{b.label}}</th>
+                </tr>
+                <tr *ngFor="let c of permClasses">
+                    <th>{{c.label}}</th>
+                    <td *ngFor="let b of permBits">
+                        <input type="checkbox" [checked]="permHas(c.key, b.bit)" [disabled]="permDialog.busy" (change)="permToggle(c.key, b.bit, $event)">
+                    </td>
+                </tr>
+            </table>
+            <div class="st-perm-specials">
+                <label class="st-perm-check" *ngFor="let sp of permSpecials"><input type="checkbox" [checked]="permHasSpecial(sp.key)" [disabled]="permDialog.busy" (change)="permToggleSpecial(sp.key, $event)"> {{sp.label}}</label>
+            </div>
+            <label class="st-perm-check" *ngIf="permDialog.hasFolder">
+                <input type="checkbox" [checked]="permDialog.recursive" [disabled]="permDialog.busy" (change)="onPermRecursive($event)"> 递归应用到文件夹内的所有内容
+            </label>
+            <ng-container *ngIf="permDialog.showOwner; else ownerHint">
+                <div class="st-perm-row">
+                    <span class="st-perm-label">所有者</span>
+                    <input class="st-input" list="st-users-list" [value]="permDialog.owner" [disabled]="permDialog.busy" (input)="onPermOwnerInput($event)" spellcheck="false" autocomplete="off">
+                    <span class="st-perm-label st-perm-group">属组</span>
+                    <input class="st-input" list="st-groups-list" [value]="permDialog.group" [disabled]="permDialog.busy" (input)="onPermGroupInput($event)" spellcheck="false" autocomplete="off">
+                </div>
+                <datalist id="st-users-list"><option *ngFor="let u of permDialog.users" [value]="u"></option></datalist>
+                <datalist id="st-groups-list"><option *ngFor="let g of permDialog.groups" [value]="g"></option></datalist>
+            </ng-container>
+            <ng-template #ownerHint>
+                <div class="st-dialog-file">当前远端账号不是 root，所有者/属组不可修改。</div>
+            </ng-template>
+            <div class="st-status st-err" *ngIf="permDialog.error">{{permDialog.error}}</div>
+            <div class="st-dialog-actions">
+                <button class="st-btn" [disabled]="permDialog.busy" (click)="cancelPermissions()">取消</button>
+                <button class="st-btn st-primary" [disabled]="permDialog.busy" (click)="applyPermissions()">{{permDialog.busy ? '正在应用...' : '应用'}}</button>
+            </div>
         </div>
     </div>
     `,
@@ -235,6 +467,80 @@ function joinRemote (dir: string, name: string): string {
             padding: 16px; background: rgba(0, 0, 0, .65); border: 2px dashed var(--theme-primary, #3b82f6);
             border-radius: 6px; z-index: 5; font-size: 13px; pointer-events: none;
         }
+        .st-menu-backdrop { position: fixed; inset: 0; z-index: 2000; }
+        .st-ctx {
+            position: fixed; z-index: 2001; min-width: 160px; max-width: 260px; box-sizing: border-box;
+            padding: 4px; background: var(--theme-bg, #1d1f21); color: var(--theme-fg, #e5e5e5);
+            border: 1px solid var(--theme-bg-more-2, #3a3d41); border-radius: 6px;
+            box-shadow: 0 6px 20px rgba(0, 0, 0, .35); font-size: 12px;
+        }
+        .st-ctx-title { padding: 4px 8px 5px; font-size: 11px; opacity: .6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .st-ctx-item {
+            display: flex; align-items: center; gap: 8px; width: 100%; box-sizing: border-box;
+            background: transparent; border: none; color: inherit; text-align: left;
+            padding: 6px 8px; border-radius: 4px; cursor: pointer; font-size: 12px; font-family: inherit;
+        }
+        .st-ctx-item:hover { background: var(--theme-bg-more-2, #3a3d41); }
+        .st-ctx-item i { width: 14px; text-align: center; color: var(--theme-secondary, #9aa0a6); }
+        .st-modal-backdrop {
+            position: fixed; inset: 0; z-index: 2002; background: rgba(0, 0, 0, .45);
+            display: flex; align-items: center; justify-content: center; padding: 16px; box-sizing: border-box;
+        }
+        .st-dialog {
+            width: min(380px, 100%); box-sizing: border-box; display: flex; flex-direction: column; gap: 10px;
+            padding: 14px; background: var(--theme-bg, #1d1f21); color: var(--theme-fg, #e5e5e5);
+            border: 1px solid var(--theme-bg-more-2, #3a3d41); border-radius: 8px;
+            box-shadow: 0 12px 36px rgba(0, 0, 0, .5); font-size: 12px;
+        }
+        .st-dialog-title { font-weight: 600; font-size: 13px; display: flex; align-items: center; gap: 6px; }
+        .st-dialog-title i { color: var(--theme-primary, #3b82f6); }
+        .st-dialog-file { font-size: 11px; opacity: .65; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .st-rename-input { width: 100%; box-sizing: border-box; }
+        .st-dialog-actions { display: flex; justify-content: flex-end; gap: 6px; }
+        .st-dialog-actions .st-btn { padding: 5px 12px; border-color: var(--theme-bg-more-2, #3a3d41); }
+        .st-dialog-actions .st-btn.st-primary {
+            background: var(--theme-primary, #3b82f6); color: var(--theme-primary-fg, #fff); border-color: transparent;
+        }
+        .st-dialog-actions .st-btn.st-primary:hover:not(:disabled) { background: var(--theme-primary, #3b82f6); opacity: .9; }
+        .st-ctx-sep { height: 1px; margin: 4px 6px; background: var(--theme-bg-more-2, #3a3d41); }
+        .st-ctx-danger, .st-ctx-danger i { color: var(--theme-danger-less, #ff6b6b); }
+        .st-danger { color: var(--theme-danger-less, #ff6b6b); }
+        .st-dialog-actions .st-btn.st-danger {
+            background: var(--theme-danger-less, #ff6b6b); color: #fff; border-color: transparent;
+        }
+        .st-dialog-actions .st-btn.st-danger:hover:not(:disabled) { background: var(--theme-danger-less, #ff6b6b); opacity: .9; }
+        .st-danger-text, .st-danger-text i { color: var(--theme-danger-less, #ff6b6b); }
+        .st-dialog-wide { width: min(460px, 100%); }
+        .st-dialog-count { font-weight: 400; opacity: .65; font-size: 11px; }
+        .st-dialog-list {
+            max-height: 130px; overflow: auto; border: 1px solid var(--theme-bg-more-2, #3a3d41);
+            border-radius: 4px; padding: 4px 6px; background: var(--theme-bg-more, #2a2c2e);
+        }
+        .st-dialog-item {
+            display: flex; align-items: center; gap: 6px; padding: 2px 0; font-size: 11px;
+            overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
+        .st-dialog-item i { color: var(--theme-secondary, #9aa0a6); width: 12px; text-align: center; }
+        .st-dialog-warn { font-size: 11px; color: #f0b429; line-height: 1.4; display: flex; gap: 6px; align-items: flex-start; }
+        .st-dialog-warn i { margin-top: 2px; }
+        .st-dialog-input { width: 100%; box-sizing: border-box; }
+        .st-perm-row { display: flex; gap: 6px; align-items: center; }
+        .st-perm-label { font-size: 11px; opacity: .8; flex: none; }
+        .st-perm-group { margin-left: 6px; }
+        .st-octal-input { width: 80px; flex: none; font-family: 'Source Code Pro', monospace; }
+        .st-perm-grid { border-collapse: collapse; width: 100%; }
+        .st-perm-grid th { font-weight: 400; font-size: 11px; opacity: .75; text-align: center; padding: 2px; }
+        .st-perm-grid td { text-align: center; padding: 2px; }
+        .st-perm-check { display: flex; align-items: center; gap: 6px; font-size: 11px; opacity: .85; }
+        .st-perm-check input { margin: 0; }
+        .st-progress-actions { float: right; }
+        .st-cancel-btn { color: var(--theme-primary, #3b82f6); }
+        .st-dialog-inputrow { display: flex; gap: 6px; align-items: center; }
+        .st-dialog-inputrow .st-dialog-input { flex: 1; min-width: 0; width: auto; }
+        .st-dir-list { max-height: 220px; }
+        .st-dir-item { cursor: pointer; }
+        .st-dir-item:hover { background: var(--theme-bg-more-2, #3a3d41); }
+        .st-perm-specials { display: flex; gap: 14px; flex-wrap: wrap; }
     `],
 })
 export class TransferPanelComponent implements OnInit, OnDestroy {
@@ -262,10 +568,76 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
     entries: Entry[] = []
     loading = false
     busy = false
+    /** True once the user asks to cancel the running task; the task loop stops at the next item. */
+    cancelRequested = false
     dragging = false
     multiSelect = false
     selected = new Set<string>()
     progress: { phase: string, name: string, bytes: number, total: number, index?: number, count?: number } | null = null
+
+    /** Right-click menu state: entry set for a row, null when the empty area (current folder) was clicked. */
+    contextMenu: { x: number, y: number, entry: Entry | null } | null = null
+    /** Entry being renamed; non-null while the rename dialog is open. */
+    renameTarget: Entry | null = null
+    renameValue = ''
+    renameError = ''
+    renaming = false
+
+    /** Prompt dialog for new file/new folder/copy-move destination. */
+    inputDialog: {
+        mode: 'newFile' | 'newDir' | 'copyMove'
+        title: string
+        hint: string
+        value: string
+        error: string
+        busy: boolean
+        sources: string[]
+    } | null = null
+    /** Delete confirmation dialog. */
+    deleteDialog: { items: Entry[], hasFolder: boolean, error: string, busy: boolean } | null = null
+    /** Copy/move conflict dialog. */
+    conflictDialog: {
+        op: 'copy' | 'move'
+        destDir: string
+        sources: string[]
+        conflicts: string[]
+        nonConflicts: string[]
+        busy: boolean
+        error: string
+    } | null = null
+    /** Permissions dialog. */
+    permDialog: {
+        targets: { name: string, path: string, isDir: boolean }[]
+        hasFolder: boolean
+        mode: number
+        octal: string
+        recursive: boolean
+        owner: string
+        group: string
+        showOwner: boolean
+        users: string[]
+        groups: string[]
+        busy: boolean
+        error: string
+    } | null = null
+    /** Upload conflict dialog (files that already exist at the destination). */
+    uploadConflictDialog: {
+        destDir: string
+        items: PlannedUpload[]
+        conflicts: PlannedUpload[]
+        nonConflicts: PlannedUpload[]
+        folders: string[]
+        dirs: string[]
+        skipped: number
+        singleName: string
+        busy: boolean
+        error: string
+    } | null = null
+    /** Remote directory picker for the copy/move destination. */
+    dirPicker: { path: string, entries: { name: string }[], loading: boolean, error: string } | null = null
+    readonly permClasses = [{ key: 'u', label: '所有者' }, { key: 'g', label: '所属组' }, { key: 'o', label: '其他用户' }]
+    readonly permBits = [{ bit: 4, label: '读' }, { bit: 2, label: '写' }, { bit: 1, label: '执行' }]
+    readonly permSpecials = [{ key: 's', bit: 0o4000, label: 'Setuid' }, { key: 'g', bit: 0o2000, label: 'Setgid' }, { key: 't', bit: 0o1000, label: 'Sticky' }]
 
     private engine: EngineClient | null = null
     private pollTimer: any = null
@@ -284,6 +656,7 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         @Inject(NgZone) private zone: NgZone,
         @Inject(ChangeDetectorRef) private cdr: ChangeDetectorRef,
         @Inject(PasswordStorageService) private passwordStorage: PasswordStorageService,
+        @Inject(ElementRef) private host: ElementRef,
     ) {}
 
     ngOnInit (): void {
@@ -325,6 +698,7 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
     /** 图钉按钮：钉住/收起右侧面板；状态存入 sshTransfer.pinned，连接保持不断开。 */
     togglePin (): void {
         this.pinned = !this.pinned
+        this.contextMenu = null
         const store = this.config.store?.sshTransfer
         if (store) {
             store.pinned = this.pinned
@@ -351,6 +725,19 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         this.resources = []
         this.multiSelect = false
         this.selected.clear()
+        this.contextMenu = null
+        this.renameTarget = null
+        this.renameValue = ''
+        this.renameError = ''
+        this.renaming = false
+        this.inputDialog = null
+        this.deleteDialog = null
+        this.conflictDialog = null
+        this.permDialog = null
+        this.uploadConflictDialog = null
+        this.dirPicker = null
+        this.busy = false
+        this.cancelRequested = false
         this.cwd = ''
         this.pathInput = ''
         this.loading = false
@@ -371,7 +758,14 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         const host = opts.host
         const port = Number(opts.port || 22)
         const user = opts.user || ''
+        const auth = typeof opts.auth === 'string' ? opts.auth : null
         let password = typeof opts.password === 'string' ? opts.password : ''
+        let privateKey = ''
+        let passphrase = ''
+        let agent = ''
+        const wantPassword = !auth || auth === 'password' || auth === 'keyboardInteractive'
+        const wantKey = !auth || auth === 'publicKey'
+        const wantAgent = !auth || auth === 'agent'
 
         if (!host) {
             this.status = 'error'
@@ -379,7 +773,36 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
             this.sync()
             return
         }
-        if (!password) {
+        if (wantKey && Array.isArray(opts.privateKeys)) {
+            for (const rawPk of opts.privateKeys) {
+                if (typeof rawPk !== 'string' || !rawPk) { continue }
+                let pkPath = rawPk.replace('%h', host).replace('%r', user)
+                pkPath = expandHome(pkPath)
+                try {
+                    if (pkPath.endsWith('.pub') || !fs.statSync(pkPath).isFile()) { continue }
+                    const keyText = fs.readFileSync(pkPath, 'utf8')
+                    // ssh2 cannot parse PuTTY's proprietary key format; skip those.
+                    if (keyText.trimStart().startsWith('PuTTY-User-Key-File-')) { continue }
+                    privateKey = keyText
+                    try {
+                        const keyHash = crypto.createHash('sha512').update(keyText).digest('hex')
+                        const storedPass = await this.passwordStorage.loadPrivateKeyPassword?.(keyHash)
+                        if (typeof storedPass === 'string' && storedPass) { passphrase = storedPass }
+                    } catch (e) {
+                        this.log.warn('[ssh-transfer] could not load private key passphrase', e)
+                    }
+                    break
+                } catch (e) {
+                    this.log.warn('[ssh-transfer] could not read private key ' + pkPath, e)
+                }
+            }
+        }
+        if (wantAgent) {
+            const sock = process.env.SSH_AUTH_SOCK || ''
+            if (sock) { agent = sock }
+        }
+        if (!wantPassword) { password = '' }
+        if (wantPassword && !password) {
             // Tabby stores passwords saved with "Set password" / "Remember" in the OS keychain
             // (or the vault), not in config.yaml. Read it through Tabby's own storage service so
             // profiles created by duplicating another profile work too.
@@ -391,9 +814,9 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
             }
             if (seq !== this.startSeq || this.destroyed) { return }
         }
-        if (!password) {
+        if (!password && !privateKey && !agent) {
             this.status = 'error'
-            this.errorMessage = '当前 SSH 配置没有保存密码：请在 Tabby 该账号设置里点「Set password」保存密码（或把 password 写入 config.yaml），然后点「重试连接」'
+            this.errorMessage = '当前 SSH 配置没有可用的登录凭据：请在 Tabby 该账号设置里保存密码、添加私钥，或确保 SSH Agent 正在运行，然后点「重试连接」'
             this.sync()
             return
         }
@@ -408,7 +831,11 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
             host,
             port,
             user,
-            password,
+            password: password || undefined,
+            auth,
+            privateKey: privateKey || undefined,
+            passphrase: passphrase || undefined,
+            agent: agent || undefined,
             resource: requested,
         })
         eng.onEvent = (ev) => this.onEngineEvent(ev)
@@ -585,6 +1012,7 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         if (!eng || this.status !== 'ready') { return }
         this.loading = true
         this.opError = ''
+        this.contextMenu = null
         const prevCwd = this.cwd
         try {
             const r = await eng.request('list', { path: p || this.cwd || '/' }, 120000)
@@ -718,6 +1146,1049 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         }
     }
 
+    private dialogOpen (): boolean {
+        return !!(this.renameTarget || this.inputDialog || this.deleteDialog || this.conflictDialog || this.uploadConflictDialog || this.permDialog || this.dirPicker)
+    }
+
+    private menuHeight (menu: { x: number, y: number, entry: Entry | null }): number {
+        if (!menu.entry) { return 220 }
+        return menu.entry.type === 'd' ? 420 : 450
+    }
+
+    private openContextMenu (ev: MouseEvent, entry: Entry | null): void {
+        const menuW = 210
+        const winW = typeof window !== 'undefined' ? window.innerWidth : 1024
+        const winH = typeof window !== 'undefined' ? window.innerHeight : 768
+        const menuH = this.menuHeight({ x: 0, y: 0, entry })
+        this.contextMenu = {
+            x: Math.max(4, Math.min(Math.round(ev.clientX), winW - menuW - 4)),
+            y: Math.max(4, Math.min(Math.round(ev.clientY), winH - menuH - 4)),
+            entry,
+        }
+        this.sync()
+    }
+
+    /** Right-click handler for a file/folder row. Suppresses the native menu and opens our own. */
+    onRowContextMenu (ev: MouseEvent, e: Entry): void {
+        ev.preventDefault()
+        ev.stopPropagation()
+        if (!this.connected || this.busy || this.switching || this.loading || this.dialogOpen() || this.renaming) { return }
+        this.openContextMenu(ev, e)
+    }
+
+    /** Right-click handler for the empty list area: actions on the current folder. */
+    onBlankContextMenu (ev: MouseEvent): void {
+        ev.preventDefault()
+        ev.stopPropagation()
+        if (!this.connected || this.busy || this.switching || this.loading || this.dialogOpen() || this.renaming) { return }
+        this.openContextMenu(ev, null)
+    }
+
+    /**
+     * Entries a context-menu action applies to. In multi-select mode, when the clicked
+     * row is one of the selected files, all selected files are targets; otherwise just
+     * the clicked row. Rename always uses only the clicked row.
+     */
+    private menuTargets (): Entry[] {
+        const menu = this.contextMenu
+        if (!menu || !menu.entry) { return [] }
+        if (this.multiSelect && menu.entry.type !== 'd' && this.selected.has(menu.entry.name)) {
+            return this.entries.filter(e => e.type !== 'd' && this.selected.has(e.name))
+        }
+        return [menu.entry]
+    }
+
+    closeContextMenu (): void {
+        if (!this.contextMenu) { return }
+        this.contextMenu = null
+        this.sync()
+    }
+
+    downloadFromMenu (): void {
+        const entry = this.contextMenu?.entry
+        this.closeContextMenu()
+        if (!entry || entry.type === 'd' || this.busy) { return }
+        this.download(entry.name).catch(() => { /* handled */ })
+    }
+
+    downloadFolderFromMenu (): void {
+        const entry = this.contextMenu?.entry
+        this.closeContextMenu()
+        if (!entry || entry.type !== 'd' || this.busy || !this.connected) { return }
+        this.downloadFolder(entry).catch(() => { /* handled */ })
+    }
+
+    openInputDialogFromMenu (mode: 'newFile' | 'newDir'): void {
+        const menu = this.contextMenu
+        this.closeContextMenu()
+        if (!menu || !this.connected || this.busy || this.dialogOpen()) { return }
+        this.inputDialog = {
+            mode,
+            title: mode === 'newDir' ? '新建文件夹' : '新建文件',
+            hint: `位置：${this.cwd || '/'}`,
+            value: '',
+            error: '',
+            busy: false,
+            sources: [],
+        }
+        this.sync()
+        setTimeout(() => this.focusDialogInput('.st-dialog-input'), 0)
+    }
+
+    openCopyMoveFromMenu (): void {
+        const menu = this.contextMenu
+        const targets = this.menuTargets()
+        this.closeContextMenu()
+        if (!menu || !this.connected || this.busy || !targets.length) { return }
+        this.inputDialog = {
+            mode: 'copyMove',
+            title: '复制 / 移动',
+            hint: `将 ${targets.length} 个项目复制或移动到（目标目录）：`,
+            value: this.cwd || '/',
+            error: '',
+            busy: false,
+            sources: targets.map(e => joinRemote(this.cwd, e.name)),
+        }
+        this.sync()
+        setTimeout(() => this.focusDialogInput('.st-dialog-input'), 0)
+    }
+
+    private focusDialogInput (selector: string): void {
+        try {
+            const el = (this.host?.nativeElement as HTMLElement | undefined)?.querySelector?.(selector) as HTMLInputElement | null
+            if (el) { el.focus(); el.select() }
+        } catch { /* ignore */ }
+    }
+
+    onInputDialogInput (ev: Event): void {
+        const dlg = this.inputDialog
+        if (!dlg) { return }
+        dlg.value = (ev.target as HTMLInputElement).value
+        if (dlg.error) {
+            dlg.error = ''
+            this.sync()
+        }
+    }
+
+    cancelInputDialog (): void {
+        if (!this.inputDialog || this.inputDialog.busy) { return }
+        this.inputDialog = null
+        this.sync()
+    }
+
+    private nameError (name: string): string {
+        if (!name) { return '名称不能为空' }
+        if (name === '.' || name === '..') { return '名称不能是 . 或 ..' }
+        if (name.includes('/') || name.includes('\0')) { return '名称不能包含 / 或 NUL 字符' }
+        if (Buffer.byteLength(name, 'utf8') > 255) { return '名称过长（最多 255 字节）' }
+        return ''
+    }
+
+    async submitInputDialog (): Promise<void> {
+        const dlg = this.inputDialog
+        const eng = this.engine
+        if (!dlg || dlg.mode === 'copyMove' || dlg.busy || !eng || !this.connected || this.busy) { return }
+        const name = dlg.value.trim()
+        const nerr = this.nameError(name)
+        if (nerr) {
+            dlg.error = nerr
+            this.sync()
+            return
+        }
+        dlg.busy = true
+        dlg.error = ''
+        this.busy = true
+        this.opError = ''
+        this.sync()
+        try {
+            const remotePath = joinRemote(this.cwd, name)
+            if (dlg.mode === 'newDir') {
+                await eng.request('createDir', { path: remotePath }, 60000)
+                this.lastMessage = `已新建文件夹 ${name}`
+            } else {
+                await eng.request('createFile', { path: remotePath }, 60000)
+                this.lastMessage = `已创建文件 ${name}`
+            }
+            this.busy = false
+            this.inputDialog = null
+            await this.loadDir(this.cwd)
+        } catch (e) {
+            this.busy = false
+            dlg.busy = false
+            dlg.error = '创建失败: ' + errMsg(e)
+        } finally {
+            this.zone.run(() => this.sync())
+        }
+    }
+
+    openDirPicker (): void {
+        const dlg = this.inputDialog
+        if (!dlg || dlg.mode !== 'copyMove' || dlg.busy || !this.connected || this.busy) { return }
+        let p = (dlg.value || '').trim() || this.cwd || '/'
+        p = path.posix.normalize(p.startsWith('/') ? p : path.posix.join(this.cwd || '/', p))
+        if (p.length > 1) { p = p.replace(/\/+$/, '') }
+        this.dirPicker = { path: p, entries: [], loading: true, error: '' }
+        this.sync()
+        this.loadDirPicker().catch(() => { /* handled */ })
+    }
+
+    private async loadDirPicker (): Promise<void> {
+        const dp = this.dirPicker
+        const eng = this.engine
+        if (!dp || !eng || !this.connected) { return }
+        dp.loading = true
+        dp.error = ''
+        this.sync()
+        try {
+            const r = await eng.request('list', { path: dp.path }, 120000)
+            if (this.dirPicker !== dp) { return }
+            dp.path = r.path || dp.path
+            dp.entries = r.entries
+                .filter((e: Entry) => e.type === 'd')
+                .sort((a: Entry, b: Entry) => a.name.localeCompare(b.name))
+                .map((e: Entry) => ({ name: e.name }))
+        } catch (e) {
+            if (this.dirPicker === dp) { dp.error = errMsg(e) }
+        } finally {
+            if (this.dirPicker === dp) {
+                dp.loading = false
+                this.zone.run(() => this.sync())
+            }
+        }
+    }
+
+    cancelDirPicker (): void {
+        if (!this.dirPicker) { return }
+        this.dirPicker = null
+        this.sync()
+    }
+
+    dirPickerUp (): void {
+        const dp = this.dirPicker
+        if (!dp || dp.loading || dp.path === '/') { return }
+        dp.path = path.posix.dirname(dp.path) || '/'
+        dp.entries = []
+        this.loadDirPicker().catch(() => { /* handled */ })
+    }
+
+    dirPickerEnter (name: string): void {
+        const dp = this.dirPicker
+        if (!dp || dp.loading || !name || name === '.' || name === '..') { return }
+        dp.path = path.posix.join(dp.path, name)
+        dp.entries = []
+        this.loadDirPicker().catch(() => { /* handled */ })
+    }
+
+    chooseDirPicker (): void {
+        const dp = this.dirPicker
+        const dlg = this.inputDialog
+        if (!dp || dp.loading || !dlg) { return }
+        dlg.value = dp.path
+        dlg.error = ''
+        this.dirPicker = null
+        this.sync()
+    }
+
+    /** Validate destination and detect conflicts before copying/moving. */
+    async prepareCopyMove (op: 'copy' | 'move'): Promise<void> {
+        const dlg = this.inputDialog
+        const eng = this.engine
+        if (!dlg || dlg.mode !== 'copyMove' || dlg.busy || !eng || !this.connected || this.busy) { return }
+        const raw = dlg.value.trim()
+        if (!raw) {
+            dlg.error = '请输入目标目录'
+            this.sync()
+            return
+        }
+        let destDir = path.posix.normalize(raw.startsWith('/') ? raw : path.posix.join(this.cwd || '/', raw))
+        if (destDir.length > 1) { destDir = destDir.replace(/\/+$/, '') }
+        const sources = dlg.sources.slice()
+        if (!sources.length) {
+            dlg.error = '没有要处理的项目'
+            this.sync()
+            return
+        }
+        dlg.busy = true
+        dlg.error = ''
+        this.sync()
+        try {
+            const st = await eng.request('stat', { path: destDir }, 60000)
+            if (!st.exists) { throw new Error('目标目录不存在: ' + destDir) }
+            if (!st.isDir) { throw new Error('目标不是目录: ' + destDir) }
+            const label = op === 'copy' ? '复制' : '移动'
+            const conflicts: string[] = []
+            const nonConflicts: string[] = []
+            for (const src of sources) {
+                const base = path.posix.basename(src)
+                const target = path.posix.join(destDir, base)
+                if (target === src) { throw new Error('源路径和目标路径相同: ' + src) }
+                if (target.startsWith(src + '/')) {
+                    throw new Error(`不能将文件夹${label}到其自身或子目录中: ` + target)
+                }
+                const ts = await eng.request('stat', { path: target }, 60000)
+                if (ts.exists) { conflicts.push(base) } else { nonConflicts.push(src) }
+            }
+            dlg.busy = false
+            if (conflicts.length) {
+                this.inputDialog = null
+                this.conflictDialog = { op, destDir, sources, conflicts, nonConflicts, busy: false, error: '' }
+                this.sync()
+            } else {
+                this.inputDialog = null
+                await this.executeTransfer(op, destDir, sources, false)
+            }
+        } catch (e) {
+            dlg.busy = false
+            dlg.error = errMsg(e)
+            this.sync()
+        }
+    }
+
+    cancelConflict (): void {
+        if (!this.conflictDialog || this.conflictDialog.busy) { return }
+        this.conflictDialog = null
+        this.sync()
+    }
+
+    async resolveConflicts (kind: 'overwrite' | 'skip'): Promise<void> {
+        const c = this.conflictDialog
+        if (!c || c.busy || this.busy || !this.connected) { return }
+        c.busy = true
+        this.sync()
+        const op = c.op
+        const destDir = c.destDir
+        const sources = kind === 'overwrite' ? c.sources.slice() : c.nonConflicts.slice()
+        const overwrite = kind === 'overwrite'
+        this.conflictDialog = null
+        if (!sources.length) { return }
+        await this.executeTransfer(op, destDir, sources, overwrite)
+    }
+
+    /** Copy or move sources (absolute paths) into destDir one by one, collecting failures. */
+    private async executeTransfer (op: 'copy' | 'move', destDir: string, sources: string[], overwrite: boolean): Promise<void> {
+        const eng = this.engine
+        if (!eng || !this.connected || this.busy || !sources.length) { return }
+        const label = op === 'copy' ? '复制' : '移动'
+        const total = sources.length
+        let ok = 0
+        const failures: string[] = []
+        this.busy = true
+        this.cancelRequested = false
+        this.opError = ''
+        this.lastMessage = ''
+        this.progress = null
+        this.zone.run(() => this.sync())
+        try {
+            for (let i = 0; i < total; i++) {
+                if (this.cancelRequested) { throw new Error('已取消') }
+                const src = sources[i]
+                this.progress = { phase: op, name: path.posix.basename(src), bytes: 0, total: 0, index: i + 1, count: total }
+                this.lastMessage = `正在${label} ${i + 1}/${total}：${path.posix.basename(src)}`
+                this.zone.run(() => this.sync())
+                try {
+                    await eng.request(op, { src, destDir, overwrite }, 0)
+                    ok++
+                } catch (e) {
+                    if (this.cancelRequested) { throw e }
+                    failures.push(`${path.posix.basename(src)}（${errMsg(e)}）`)
+                }
+            }
+            await this.loadDir(this.cwd)
+            if (total === 1 && ok === 1) {
+                this.lastMessage = `已${label} ${path.posix.basename(sources[0])} → ${destDir}`
+            } else {
+                this.lastMessage = `已${label} ${ok}/${total} 个项目 → ${destDir}`
+            }
+            if (failures.length) {
+                this.opError = `有 ${failures.length} 个项目${label}失败: ` + failures.join('；')
+            }
+        } catch (e) {
+            if (this.cancelRequested || errMsg(e) === '已取消') {
+                this.lastMessage = `已取消${label}`
+                if (failures.length) { this.opError = `有 ${failures.length} 个项目${label}失败: ` + failures.join('；') }
+                await this.loadDir(this.cwd).catch(() => { /* ignore */ })
+            } else {
+                this.opError = label + '失败: ' + errMsg(e)
+            }
+        } finally {
+            this.busy = false
+            this.progress = null
+            this.cancelRequested = false
+            this.zone.run(() => this.sync())
+        }
+    }
+
+    async copyPathFromMenu (): Promise<void> {
+        const menu = this.contextMenu
+        if (!menu) { return }
+        let text = ''
+        if (!menu.entry) {
+            text = this.cwd || '/'
+        } else {
+            const targets = this.menuTargets()
+            text = targets.map(e => joinRemote(this.cwd, e.name)).join('\n')
+        }
+        this.closeContextMenu()
+        if (!text) { return }
+        let copied = false
+        try {
+            await navigator.clipboard.writeText(text)
+            copied = true
+        } catch { /* try Electron clipboard */ }
+        if (!copied) {
+            try {
+                // eslint-disable-next-line @typescript-eslint/no-var-requires
+                const electron = require('electron')
+                electron.clipboard.writeText(text)
+                copied = true
+            } catch (e) {
+                this.opError = '复制路径失败: ' + errMsg(e)
+            }
+        }
+        if (copied) {
+            this.opError = ''
+            this.lastMessage = text.includes('\n') ? `已复制 ${text.split('\n').length} 个路径` : `已复制路径：${text}`
+        }
+        this.sync()
+    }
+
+    openPermissionsFromMenu (): void {
+        const menu = this.contextMenu
+        const targets = this.menuTargets()
+        this.closeContextMenu()
+        if (!menu || !this.connected || this.busy) { return }
+        let list: { name: string, path: string, isDir: boolean }[] = targets.map(e => ({
+            name: e.name,
+            path: joinRemote(this.cwd, e.name),
+            isDir: e.type === 'd',
+        }))
+        if (!menu.entry) {
+            list = [{ name: this.cwd || '/', path: this.cwd || '/', isDir: true }]
+        }
+        if (!list.length) { return }
+        this.openPermissionsDialog(list).catch(() => { /* handled */ })
+    }
+
+    private async openPermissionsDialog (list: { name: string, path: string, isDir: boolean }[]): Promise<void> {
+        const eng = this.engine
+        if (!eng || !this.connected || this.busy || !list.length) { return }
+        this.busy = true
+        this.opError = ''
+        this.lastMessage = '正在读取权限...'
+        this.zone.run(() => this.sync())
+        try {
+            const first = list[0]
+            const ident = await eng.request('identity', {}, 30000)
+            const st = await eng.request('stat', { path: first.path }, 60000)
+            if (!st.exists) { throw new Error('路径不存在: ' + first.path) }
+            let users: string[] = []
+            let groups: string[] = []
+            if (ident.isRoot) {
+                try {
+                    const ug = await eng.request('usersGroups', {}, 60000)
+                    users = ug.users || []
+                    groups = ug.groups || []
+                } catch { /* picker lists are optional */ }
+            }
+            const mode = (Number(st.mode) || 0) & 0o7777
+            this.permDialog = {
+                targets: list,
+                hasFolder: list.some(t => t.isDir),
+                mode,
+                octal: this.modeOctal(mode),
+                recursive: false,
+                owner: st.owner || '',
+                group: st.group || '',
+                showOwner: !!ident.isRoot,
+                users,
+                groups,
+                busy: false,
+                error: '',
+            }
+        } catch (e) {
+            this.opError = '读取权限失败: ' + errMsg(e)
+        } finally {
+            this.busy = false
+            this.lastMessage = ''
+            this.zone.run(() => this.sync())
+        }
+    }
+
+    permHas (cls: string, bit: number): boolean {
+        const d = this.permDialog
+        if (!d) { return false }
+        const shift = cls === 'u' ? 6 : (cls === 'g' ? 3 : 0)
+        return ((d.mode >> shift) & bit) !== 0
+    }
+
+    permToggle (cls: string, bit: number, ev: Event): void {
+        const d = this.permDialog
+        if (!d || d.busy) { return }
+        const shift = cls === 'u' ? 6 : (cls === 'g' ? 3 : 0)
+        const mask = bit << shift
+        d.mode = (ev.target as HTMLInputElement).checked ? (d.mode | mask) : (d.mode & ~mask)
+        d.octal = this.modeOctal(d.mode)
+        d.error = ''
+        this.sync()
+    }
+
+    onPermOctalInput (ev: Event): void {
+        const d = this.permDialog
+        if (!d || d.busy) { return }
+        const v = (ev.target as HTMLInputElement).value.trim()
+        d.octal = v
+        d.error = ''
+        if (/^[0-7]{3,4}$/.test(v)) {
+            d.mode = parseInt(v, 8)
+            this.sync()
+        }
+    }
+
+    onPermRecursive (ev: Event): void {
+        const d = this.permDialog
+        if (!d || d.busy) { return }
+        d.recursive = (ev.target as HTMLInputElement).checked
+        this.sync()
+    }
+
+    onPermOwnerInput (ev: Event): void {
+        const d = this.permDialog
+        if (!d || d.busy) { return }
+        d.owner = (ev.target as HTMLInputElement).value
+        if (d.error) { d.error = ''; this.sync() }
+    }
+
+    onPermGroupInput (ev: Event): void {
+        const d = this.permDialog
+        if (!d || d.busy) { return }
+        d.group = (ev.target as HTMLInputElement).value
+        if (d.error) { d.error = ''; this.sync() }
+    }
+
+    cancelPermissions (): void {
+        if (!this.permDialog || this.permDialog.busy) { return }
+        this.permDialog = null
+        this.sync()
+    }
+
+    async applyPermissions (): Promise<void> {
+        const d = this.permDialog
+        const eng = this.engine
+        if (!d || d.busy || !eng || !this.connected || this.busy) { return }
+        const octal = d.octal.trim()
+        if (!/^[0-7]{3,4}$/.test(octal)) {
+            d.error = '请输入 3–4 位八进制权限（例如 755 或 4755）'
+            this.sync()
+            return
+        }
+        const owner = d.owner.trim()
+        const group = d.group.trim()
+        if (d.showOwner && !owner && !group) {
+            d.error = '请输入所有者或属组'
+            this.sync()
+            return
+        }
+        const total = d.targets.length
+        this.permDialog = null
+        this.busy = true
+        this.cancelRequested = false
+        this.opError = ''
+        this.lastMessage = ''
+        this.progress = null
+        this.zone.run(() => this.sync())
+        let ok = 0
+        const failures: string[] = []
+        try {
+            for (let i = 0; i < total; i++) {
+                if (this.cancelRequested) { throw new Error('已取消') }
+                const t = d.targets[i]
+                this.progress = { phase: 'chmod', name: t.name, bytes: 0, total: 0, index: i + 1, count: total }
+                this.lastMessage = `正在应用权限 ${i + 1}/${total}：${t.name}`
+                this.zone.run(() => this.sync())
+                try {
+                    const recursive = t.isDir && d.recursive
+                    await eng.request('chmod', { path: t.path, mode: octal, recursive }, 0)
+                    if (d.showOwner && (owner || group)) {
+                        await eng.request('chown', { path: t.path, owner, group, recursive }, 0)
+                    }
+                    ok++
+                } catch (e) {
+                    if (this.cancelRequested) { throw e }
+                    failures.push(`${t.name}（${errMsg(e)}）`)
+                }
+            }
+            await this.loadDir(this.cwd)
+            this.lastMessage = total === 1 ? `已更新 ${ok} 项权限` : `已更新 ${ok}/${total} 项权限`
+            if (failures.length) {
+                this.opError = `有 ${failures.length} 项权限修改失败: ` + failures.join('；')
+            }
+        } catch (e) {
+            if (this.cancelRequested || errMsg(e) === '已取消') {
+                this.lastMessage = '已取消权限修改'
+                if (failures.length) { this.opError = `有 ${failures.length} 项权限修改失败: ` + failures.join('；') }
+                await this.loadDir(this.cwd).catch(() => { /* ignore */ })
+            } else {
+                this.opError = '应用权限失败: ' + errMsg(e)
+            }
+        } finally {
+            this.busy = false
+            this.progress = null
+            this.cancelRequested = false
+            this.zone.run(() => this.sync())
+        }
+    }
+
+    deleteFromMenu (): void {
+        const targets = this.menuTargets()
+        this.closeContextMenu()
+        if (!this.connected || this.busy || !targets.length) { return }
+        this.deleteDialog = {
+            items: targets,
+            hasFolder: targets.some(e => e.type === 'd'),
+            error: '',
+            busy: false,
+        }
+        this.sync()
+    }
+
+    cancelDelete (): void {
+        if (!this.deleteDialog || this.deleteDialog.busy) { return }
+        this.deleteDialog = null
+        this.sync()
+    }
+
+    async confirmDelete (): Promise<void> {
+        const d = this.deleteDialog
+        const eng = this.engine
+        if (!d || d.busy || !eng || !this.connected || this.busy) { return }
+        this.deleteDialog = null
+        this.busy = true
+        this.cancelRequested = false
+        this.opError = ''
+        this.lastMessage = ''
+        this.progress = null
+        this.zone.run(() => this.sync())
+        const total = d.items.length
+        let ok = 0
+        const failures: string[] = []
+        try {
+            for (let i = 0; i < total; i++) {
+                if (this.cancelRequested) { throw new Error('已取消') }
+                const it = d.items[i]
+                this.progress = { phase: 'delete', name: it.name, bytes: 0, total: 0, index: i + 1, count: total }
+                this.lastMessage = `正在删除 ${i + 1}/${total}：${it.name}`
+                this.zone.run(() => this.sync())
+                try {
+                    await eng.request('remove', { path: joinRemote(this.cwd, it.name) }, 0)
+                    ok++
+                    if (this.multiSelect) { this.selected.delete(it.name) }
+                } catch (e) {
+                    if (this.cancelRequested) { throw e }
+                    failures.push(`${it.name}（${errMsg(e)}）`)
+                }
+            }
+            await this.loadDir(this.cwd)
+            this.lastMessage = `已删除 ${ok}/${total} 项`
+            if (failures.length) {
+                this.opError = `有 ${failures.length} 项删除失败: ` + failures.join('；')
+            }
+        } catch (e) {
+            if (this.cancelRequested || errMsg(e) === '已取消') {
+                this.lastMessage = '已取消删除'
+                if (failures.length) { this.opError = `有 ${failures.length} 项删除失败: ` + failures.join('；') }
+                await this.loadDir(this.cwd).catch(() => { /* ignore */ })
+            } else {
+                this.opError = '删除失败: ' + errMsg(e)
+            }
+        } finally {
+            this.busy = false
+            this.progress = null
+            this.cancelRequested = false
+            this.zone.run(() => this.sync())
+        }
+    }
+
+    /** Recursively download a remote folder. Prefers a remote tar.gz stream and falls back to per-file downloads. */
+    private async downloadFolder (entry: Entry): Promise<void> {
+        const eng = this.engine
+        if (!eng || !this.connected || this.busy || entry.type !== 'd') { return }
+        const cfg = this.cfg()
+        const downloadDir = expandHome(cfg.downloadDir || '~/Downloads')
+        const remoteDir = joinRemote(this.cwd, entry.name)
+        const localBase = uniqueLocalDir(downloadDir, entry.name)
+        const token = crypto.randomBytes(6).toString('hex')
+        const remoteTgz = `/tmp/qft-dl-${token}.tgz`
+        const localTgz = path.join(os.tmpdir(), `qft-dl-${token}.tgz`)
+        const startedAt = Date.now()
+        this.busy = true
+        this.cancelRequested = false
+        this.opError = ''
+        this.lastMessage = ''
+        this.progress = null
+        this.zone.run(() => this.sync())
+        try {
+            fs.mkdirSync(localBase, { recursive: true })
+            try {
+                const res = await this.downloadFolderTar(entry, localBase, remoteDir, remoteTgz, localTgz)
+                const secs = (Date.now() - startedAt) / 1000
+                this.lastMessage = res.files
+                    ? `已下载文件夹 ${entry.name}：${res.files} 个文件 → ${localBase}（共 ${this.formatSize(res.bytes)}，${secs.toFixed(1)}s）`
+                    : `已下载空文件夹 ${entry.name} → ${localBase}`
+                if (res.skipped) { this.lastMessage += `（已跳过 ${res.skipped} 个符号链接/特殊文件）` }
+            } catch (e) {
+                if (this.cancelRequested || errMsg(e) === '已取消') { throw e }
+                this.log.warn('[ssh-transfer] tar download failed, falling back to per-file download', e)
+                // Remove anything a partial extraction may have left behind before retrying per file.
+                fs.rmSync(localBase, { recursive: true, force: true })
+                fs.mkdirSync(localBase, { recursive: true })
+                await this.downloadFolderPerFile(entry, localBase, remoteDir)
+            }
+        } catch (e) {
+            if (this.cancelRequested || errMsg(e) === '已取消') {
+                this.lastMessage = '已取消下载文件夹'
+            } else {
+                this.opError = '下载文件夹失败: ' + errMsg(e)
+            }
+        } finally {
+            try { fs.rmSync(localTgz, { force: true }) } catch { /* ignore */ }
+            try {
+                // Also clean up on cancel: a cancelled tar leaves a partial archive in /tmp.
+                if (this.engine && this.connected) {
+                    await this.engine.request('exec', { cmd: `rm -f -- ${shellQuote(remoteTgz)}`, timeoutMs: 30000 }, 0)
+                }
+            } catch { /* ignore cleanup failure */ }
+            this.busy = false
+            this.progress = null
+            this.cancelRequested = false
+            this.zone.run(() => this.sync())
+        }
+    }
+
+    private async downloadFolderTar (entry: Entry, localBase: string, remoteDir: string, remoteTgz: string, localTgz: string): Promise<{ files: number, bytes: number, skipped: number }> {
+        const eng = this.engine
+        if (!eng) { throw new Error('传输引擎未运行') }
+        const parent = path.posix.dirname(remoteDir)
+        const base = path.posix.basename(remoteDir)
+        this.progress = { phase: 'tar', name: entry.name, bytes: 0, total: 0 }
+        this.lastMessage = `正在打包远程文件夹 ${entry.name}...`
+        this.zone.run(() => this.sync())
+        const cmd = `cd -- ${shellQuote(parent)} && tar -czf ${shellQuote(remoteTgz)} -- ${shellQuote('./' + base)} 2>&1 && echo QFT_TAR_OK`
+        const out = await eng.request('exec', { cmd, timeoutMs: 1800000 }, 0)
+        if (!String(out).includes('QFT_TAR_OK')) { throw new Error('远端打包失败: ' + String(out).trim()) }
+        if (this.cancelRequested) { throw new Error('已取消') }
+        this.progress = { phase: 'download', name: entry.name + '.tar.gz', bytes: 0, total: 0 }
+        this.lastMessage = `正在下载文件夹归档 ${entry.name}...`
+        this.zone.run(() => this.sync())
+        const dl = await eng.request('download', { path: remoteTgz, localDir: path.dirname(localTgz), localName: path.basename(localTgz) }, 0)
+        if (this.cancelRequested) { throw new Error('已取消') }
+        this.progress = { phase: 'extract', name: entry.name, bytes: 0, total: 0 }
+        this.lastMessage = `正在解压文件夹 ${entry.name}...`
+        this.zone.run(() => this.sync())
+        return await this.extractLocalArchive(dl.localPath || localTgz, localBase, entry.name)
+    }
+
+    private async extractLocalArchive (archive: string, localBase: string, entryName: string): Promise<{ files: number, bytes: number, skipped: number }> {
+        const list = await this.runLocal('tar', ['-tzf', archive])
+        const lines = String(list).split(/\r?\n/).filter(l => l.length > 0)
+        const prefix = './' + entryName
+        for (const raw of lines) {
+            const l = raw.replace(/\/+$/, '')
+            if (!l || l.startsWith('/') || /^[A-Za-z]:/.test(l) || l.split('/').includes('..')) {
+                throw new Error('归档条目异常: ' + raw)
+            }
+            if (l !== prefix && !l.startsWith(prefix + '/')) {
+                throw new Error('归档条目不在目标文件夹内: ' + raw)
+            }
+        }
+        await this.runLocal('tar', ['-xzf', archive, '-C', localBase, '--strip-components=2'])
+        let skipped = 0
+        const clean = (dir: string): void => {
+            for (const it of fs.readdirSync(dir, { withFileTypes: true })) {
+                const p = path.join(dir, it.name)
+                if (it.isSymbolicLink()) {
+                    fs.unlinkSync(p)
+                    skipped++
+                } else if (it.isDirectory()) {
+                    clean(p)
+                }
+            }
+        }
+        clean(localBase)
+        let files = 0
+        let bytes = 0
+        const count = (dir: string): void => {
+            for (const it of fs.readdirSync(dir, { withFileTypes: true })) {
+                const p = path.join(dir, it.name)
+                if (it.isDirectory()) {
+                    count(p)
+                } else if (it.isFile()) {
+                    files++
+                    try { bytes += fs.statSync(p).size } catch { /* ignore */ }
+                }
+            }
+        }
+        count(localBase)
+        return { files, bytes, skipped }
+    }
+
+    private runLocal (cmd: string, args: string[], timeout = 600000): Promise<string> {
+        return new Promise((resolve, reject) => {
+            cp.execFile(cmd, args, { maxBuffer: 256 * 1024 * 1024, timeout }, (err, stdout, stderr) => {
+                if (err) {
+                    reject(new Error(String(stderr || err.message || err).trim()))
+                    return
+                }
+                resolve(String(stdout || ''))
+            })
+        })
+    }
+
+    private async downloadFolderPerFile (entry: Entry, localBase: string, remoteDir: string): Promise<void> {
+        const eng = this.engine
+        if (!eng) { throw new Error('传输引擎未运行') }
+        this.progress = null
+        const files: { remotePath: string, relPath: string, size: number }[] = []
+        let skipped = 0
+        const walk = async (dir: string, rel: string): Promise<void> => {
+            if (this.cancelRequested) { throw new Error('已取消') }
+            const r = await eng.request('list', { path: dir }, 120000)
+            const base = r.path || dir
+            for (const e of r.entries) {
+                if (this.cancelRequested) { throw new Error('已取消') }
+                const childRel = rel ? rel + '/' + e.name : e.name
+                if (e.type === 'd') {
+                    fs.mkdirSync(path.join(localBase, childRel), { recursive: true })
+                    await walk(joinRemote(base, e.name), childRel)
+                } else if (e.type === 'f') {
+                    files.push({ remotePath: joinRemote(base, e.name), relPath: childRel, size: e.size })
+                } else {
+                    skipped++
+                }
+            }
+        }
+        await walk(remoteDir, '')
+        let ok = 0
+        let totalBytes = 0
+        let totalSeconds = 0
+        const failures: string[] = []
+        for (let i = 0; i < files.length; i++) {
+            if (this.cancelRequested) { throw new Error('已取消') }
+            const f = files[i]
+            this.progress = { phase: 'download', name: f.relPath, bytes: 0, total: f.size, index: i + 1, count: files.length }
+            this.lastMessage = `正在下载文件夹 ${entry.name}：${i + 1}/${files.length} 个文件...`
+            this.zone.run(() => this.sync())
+            try {
+                const localDir = path.join(localBase, path.posix.dirname(f.relPath))
+                fs.mkdirSync(localDir, { recursive: true })
+                const r = await eng.request('download', { path: f.remotePath, localDir, localName: path.posix.basename(f.relPath) }, 0)
+                ok++
+                totalBytes += Number(r.bytes || 0)
+                totalSeconds += Number(r.seconds || 0)
+            } catch (e) {
+                if (this.cancelRequested) { throw e }
+                failures.push(`${f.relPath}（${errMsg(e)}）`)
+            }
+        }
+        if (!files.length) {
+            this.lastMessage = `已下载空文件夹 ${entry.name} → ${localBase}`
+        } else {
+            this.lastMessage = `已下载文件夹 ${entry.name}：${ok}/${files.length} 个文件 → ${localBase}（共 ${this.formatSize(totalBytes)}，${totalSeconds.toFixed(1)}s）`
+        }
+        if (skipped) { this.lastMessage += `（已跳过 ${skipped} 个符号链接/特殊文件）` }
+        if (failures.length) { this.opError = `有 ${failures.length} 个文件下载失败: ` + failures.join('；') }
+    }
+
+    startRenameFromMenu (): void {
+        const entry = this.contextMenu?.entry
+        this.closeContextMenu()
+        if (!entry || !this.connected || this.busy || this.renaming) { return }
+        this.renameTarget = entry
+        this.renameValue = entry.name
+        this.renameError = ''
+        this.renaming = false
+        this.sync()
+        setTimeout(() => this.focusRenameInput(), 0)
+    }
+
+    private focusRenameInput (): void {
+        try {
+            const el = (this.host?.nativeElement as HTMLElement | undefined)?.querySelector?.('.st-rename-input') as HTMLInputElement | null
+            if (el) { el.focus(); el.select() }
+        } catch { /* ignore */ }
+    }
+
+    onRenameInput (ev: Event): void {
+        this.renameValue = (ev.target as HTMLInputElement).value
+        if (this.renameError) { this.renameError = '' }
+    }
+
+    cancelRename (): void {
+        if (this.renaming) { return }
+        this.renameTarget = null
+        this.renameValue = ''
+        this.renameError = ''
+        this.sync()
+    }
+
+    async commitRename (): Promise<void> {
+        if (this.renaming) { return }
+        const target = this.renameTarget
+        const eng = this.engine
+        if (!target || !eng || !this.connected || this.busy) { return }
+        const oldName = target.name
+        const newName = this.renameValue.trim()
+        if (!newName) {
+            this.renameError = '名称不能为空'
+            this.sync()
+            return
+        }
+        if (newName === oldName) {
+            this.cancelRename()
+            return
+        }
+        if (newName === '.' || newName === '..' || newName.includes('/') || newName.includes('\0')) {
+            this.renameError = '名称不能包含 /，也不能是 . 或 ..'
+            this.sync()
+            return
+        }
+        if (Buffer.byteLength(newName, 'utf8') > 255) {
+            this.renameError = '名称过长（最多 255 字节）'
+            this.sync()
+            return
+        }
+        this.renaming = true
+        this.renameError = ''
+        this.sync()
+        try {
+            await eng.request('rename', { path: joinRemote(this.cwd, oldName), newName }, 60000)
+            this.renaming = false
+            this.renameTarget = null
+            this.renameValue = ''
+            this.lastMessage = `已重命名 ${oldName} → ${newName}`
+            this.opError = ''
+            if (this.multiSelect && this.selected.has(oldName)) {
+                this.selected.delete(oldName)
+                this.selected.add(newName)
+            }
+            await this.loadDir(this.cwd)
+            this.sync()
+        } catch (e) {
+            this.renaming = false
+            this.renameError = '重命名失败: ' + errMsg(e)
+            this.sync()
+        }
+    }
+
+    @HostListener('document:keydown', ['$event'])
+    onDocumentKeydown (ev: KeyboardEvent): void {
+        if (ev.key === 'Escape') {
+            if (this.dirPicker) {
+                this.cancelDirPicker()
+            } else if (this.renameTarget) {
+                if (!this.renaming) { this.cancelRename() }
+            } else if (this.inputDialog) {
+                this.cancelInputDialog()
+            } else if (this.deleteDialog) {
+                this.cancelDelete()
+            } else if (this.conflictDialog) {
+                this.cancelConflict()
+            } else if (this.uploadConflictDialog) {
+                this.cancelUploadConflicts()
+            } else if (this.permDialog) {
+                this.cancelPermissions()
+            } else if (this.contextMenu) {
+                this.closeContextMenu()
+            }
+            return
+        }
+        const el = ev.target as HTMLElement | null
+        const typing = !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || (el as any).isContentEditable)
+        if (typing || ev.metaKey || ev.ctrlKey || ev.altKey) { return }
+        if (ev.key === 'F2') {
+            if (!this.connected || this.busy || this.switching || this.loading || this.renaming || this.dialogOpen()) { return }
+            if (this.contextMenu?.entry) {
+                this.startRenameFromMenu()
+                ev.preventDefault()
+                return
+            }
+            if (this.multiSelect && this.selected.size === 1) {
+                const name = Array.from(this.selected)[0]
+                const e = this.entries.find(x => x.name === name)
+                if (e) {
+                    this.renameTarget = e
+                    this.renameValue = e.name
+                    this.renameError = ''
+                    this.renaming = false
+                    this.sync()
+                    setTimeout(() => this.focusRenameInput(), 0)
+                    ev.preventDefault()
+                }
+            }
+            return
+        }
+        if (ev.key === 'Delete') {
+            if (!this.connected || this.busy || this.switching || this.loading || this.renaming || this.dialogOpen()) { return }
+            if (this.contextMenu?.entry) {
+                this.deleteFromMenu()
+                ev.preventDefault()
+                return
+            }
+            if (this.multiSelect && this.selected.size) {
+                const targets = this.entries.filter(e => e.type !== 'd' && this.selected.has(e.name))
+                if (targets.length) {
+                    this.deleteDialog = { items: targets, hasFolder: targets.some(e => e.type === 'd'), error: '', busy: false }
+                    this.sync()
+                    ev.preventDefault()
+                }
+            }
+        }
+    }
+
+    progressLabel (phase: string): string {
+        switch (phase) {
+            case 'download': return '下载'
+            case 'upload': return '上传'
+            case 'copy': return '复制'
+            case 'move': return '移动'
+            case 'delete': return '删除'
+            case 'chmod': return '权限'
+            case 'tar': return '打包'
+            case 'extract': return '解压'
+            default: return phase || ''
+        }
+    }
+
+    /** Ask the engine to abort the running operation; task loops stop at the next boundary. */
+    cancelTask (): void {
+        if (!this.busy || this.cancelRequested) { return }
+        this.cancelRequested = true
+        this.opError = ''
+        this.lastMessage = '正在取消当前操作...'
+        try { this.engine?.cancel('已取消') } catch { /* ignore */ }
+        this.sync()
+    }
+
+    private modeOctal (mode: number): string {
+        const m = (Number(mode) || 0) & 0o7777
+        return (m & 0o7000) ? m.toString(8).padStart(4, '0') : (m & 0o777).toString(8).padStart(3, '0')
+    }
+
+    permHasSpecial (key: string): boolean {
+        const d = this.permDialog
+        const sp = this.permSpecials.find(x => x.key === key)
+        return !!d && !!sp && (d.mode & sp.bit) !== 0
+    }
+
+    permToggleSpecial (key: string, ev: Event): void {
+        const d = this.permDialog
+        const sp = this.permSpecials.find(x => x.key === key)
+        if (!d || !sp || d.busy) { return }
+        d.mode = (ev.target as HTMLInputElement).checked ? (d.mode | sp.bit) : (d.mode & ~sp.bit)
+        d.octal = this.modeOctal(d.mode)
+        d.error = ''
+        this.sync()
+    }
+
     async download (name: string): Promise<void> {
         await this.downloadMany([name])
     }
@@ -733,12 +2204,16 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         let totalBytes = 0
         let totalSeconds = 0
         const failures: string[] = []
+        const failedNames: string[] = []
         this.busy = true
+        this.cancelRequested = false
         this.opError = ''
         this.lastMessage = ''
         this.zone.run(() => this.sync())
+        let wasCancelled = false
         try {
             for (let i = 0; i < names.length; i++) {
+                if (this.cancelRequested) { throw new Error('已取消') }
                 const name = names[i]
                 const remotePath = joinRemote(this.cwd, name)
                 const entry = this.entries.find(x => x.name === name)
@@ -753,7 +2228,9 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
                         this.lastMessage = `已下载 ${name} → ${r.localPath}（${this.formatSize(r.bytes)}，${Number(r.seconds || 0).toFixed(1)}s）`
                     }
                 } catch (e) {
+                    if (this.cancelRequested) { throw e }
                     failures.push(`${name}（${errMsg(e)}）`)
+                    failedNames.push(name)
                     if (total === 1) { this.opError = '下载失败: ' + errMsg(e) }
                 }
             }
@@ -765,12 +2242,32 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
                     this.opError = `有 ${failures.length} 个文件下载失败: ` + failures.join('；')
                 }
             }
+        } catch (e) {
+            if (this.cancelRequested || errMsg(e) === '已取消') {
+                wasCancelled = true
+                this.lastMessage = okCount ? `已下载 ${okCount}/${total} 个文件后取消` : '已取消下载'
+                if (failures.length) { this.opError = `有 ${failures.length} 个文件下载失败: ` + failures.join('；') }
+            } else {
+                this.opError = '下载失败: ' + errMsg(e)
+            }
         } finally {
             this.busy = false
             this.progress = null
+            this.cancelRequested = false
             if (leaveMulti) {
-                this.multiSelect = false
-                this.selected.clear()
+                if (wasCancelled) {
+                    // Keep the original selection while multi-select stays on; nothing is cleared
+                    // so the user can retry immediately.
+                    this.multiSelect = true
+                } else if (failures.length) {
+                    // Stay in multi-select mode with the failed files still selected so they
+                    // can be retried with one click.
+                    this.multiSelect = true
+                    this.selected = new Set(failedNames)
+                } else {
+                    this.multiSelect = false
+                    this.selected.clear()
+                }
             }
             this.zone.run(() => this.sync())
         }
@@ -931,13 +2428,14 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         const eng = this.engine
         if (!eng || !this.connected || this.busy || !paths.length) { return }
         this.busy = true
+        this.cancelRequested = false
         this.opError = ''
         this.lastMessage = ''
         this.progress = null
         this.zone.run(() => this.sync())
         try {
             const dirs: string[] = []
-            const files: { localPath: string, relativePath: string, size: number }[] = []
+            const files: UploadFile[] = []
             const folders: string[] = []
             let skipped = 0
             for (const p of paths) {
@@ -958,54 +2456,193 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
                 }
             }
             const singleName = paths.length === 1 && !folders.length && files.length === 1 ? files[0].relativePath : ''
-            const total = files.length
+            const items: PlannedUpload[] = files.map(f => {
+                const remoteDest = joinRemote(this.cwd || '/', f.relativePath)
+                return {
+                    localPath: f.localPath,
+                    relPath: f.relativePath,
+                    remoteDir: path.posix.dirname(remoteDest),
+                    remoteName: path.posix.basename(remoteDest),
+                    size: f.size,
+                }
+            })
+            const conflicts: PlannedUpload[] = []
+            const nonConflicts: PlannedUpload[] = []
+            for (const it of items) {
+                if (this.cancelRequested) { throw new Error('已取消') }
+                const st = await eng.request('stat', { path: joinRemote(it.remoteDir, it.remoteName) }, 60000)
+                if (st.exists) { conflicts.push(it) } else { nonConflicts.push(it) }
+            }
+            this.progress = null
+            if (conflicts.length) {
+                this.busy = false
+                this.cancelRequested = false
+                this.uploadConflictDialog = {
+                    destDir: this.cwd || '/', items, conflicts, nonConflicts, folders, dirs, skipped, singleName, busy: false, error: '',
+                }
+                this.zone.run(() => this.sync())
+                return
+            }
+            this.busy = false
+            await this.executeUpload(folders, dirs, skipped, singleName, items)
+        } catch (e) {
+            if (this.cancelRequested || errMsg(e) === '已取消') {
+                this.lastMessage = '已取消上传'
+            } else {
+                this.opError = '上传失败: ' + errMsg(e)
+            }
+            this.busy = false
+            this.progress = null
+            this.cancelRequested = false
+            this.zone.run(() => this.sync())
+        }
+    }
+
+    cancelUploadConflicts (): void {
+        const dlg = this.uploadConflictDialog
+        if (!dlg || dlg.busy) { return }
+        this.uploadConflictDialog = null
+        this.busy = false
+        this.progress = null
+        this.cancelRequested = false
+        this.sync()
+    }
+
+    async resolveUploadConflicts (kind: 'skip' | 'rename' | 'overwrite'): Promise<void> {
+        const dlg = this.uploadConflictDialog
+        const eng = this.engine
+        if (!dlg || dlg.busy || this.busy || !eng || !this.connected) { return }
+        dlg.busy = true
+        dlg.error = ''
+        this.sync()
+        try {
+            let items: PlannedUpload[]
+            if (kind === 'skip') {
+                items = dlg.nonConflicts.slice()
+            } else if (kind === 'overwrite') {
+                items = dlg.items.slice()
+            } else {
+                const conflictKeys = new Set(dlg.conflicts.map(c => c.remoteDir + '\u0000' + c.remoteName))
+                items = []
+                for (const it of dlg.items) {
+                    if (!conflictKeys.has(it.remoteDir + '\u0000' + it.remoteName)) {
+                        items.push(it)
+                    } else {
+                        const newName = await this.uniqueRemoteName(it.remoteDir, it.remoteName)
+                        const slash = it.relPath.lastIndexOf('/')
+                        const newRel = slash >= 0 ? it.relPath.slice(0, slash + 1) + newName : newName
+                        items.push({ ...it, remoteName: newName, relPath: newRel })
+                    }
+                }
+            }
+            if (!items.length) {
+                this.uploadConflictDialog = null
+                this.busy = false
+                this.lastMessage = '已跳过冲突文件'
+                this.cancelRequested = false
+                this.sync()
+                return
+            }
+            const folders = dlg.folders.slice()
+            const dirs = dlg.dirs.slice()
+            const skipped = dlg.skipped
+            const singleName = dlg.singleName
+            this.uploadConflictDialog = null
+            await this.executeUpload(folders, dirs, skipped, singleName, items)
+        } catch (e) {
+            dlg.busy = false
+            dlg.error = errMsg(e)
+            this.sync()
+        }
+    }
+
+    private async uniqueRemoteName (dir: string, name: string): Promise<string> {
+        const eng = this.engine
+        if (!eng) { throw new Error('传输引擎未运行') }
+        const ext = path.posix.extname(name)
+        const base = ext ? name.slice(0, -ext.length) : name
+        for (let i = 1; i <= 9999; i++) {
+            const candidate = `${base} (${i})${ext}`
+            const st = await eng.request('stat', { path: joinRemote(dir, candidate) }, 60000)
+            if (!st.exists) { return candidate }
+        }
+        throw new Error('找不到可用的新名称: ' + name)
+    }
+
+    private async executeUpload (folders: string[], dirs: string[], skipped: number, singleName: string, items: PlannedUpload[]): Promise<void> {
+        const eng = this.engine
+        if (!eng || !this.connected || this.busy) { return }
+        this.busy = true
+        this.cancelRequested = false
+        this.opError = ''
+        this.lastMessage = ''
+        this.progress = null
+        this.zone.run(() => this.sync())
+        const total = items.length
+        let ok = 0
+        let totalBytes = 0
+        let totalSeconds = 0
+        const failures: string[] = []
+        try {
             if (dirs.length) {
                 this.lastMessage = '正在创建远端目录...'
                 this.zone.run(() => this.sync())
                 const remoteDirs = dirs.map(d => joinRemote(this.cwd || '/', d))
                 await eng.request('mkdirp', { paths: remoteDirs }, 0)
             }
-            let totalBytes = 0
-            let totalSeconds = 0
-            for (let i = 0; i < files.length; i++) {
-                const f = files[i]
-                const remoteDest = joinRemote(this.cwd || '/', f.relativePath)
-                const remoteDir = path.posix.dirname(remoteDest)
-                const remoteName = path.posix.basename(remoteDest)
-                this.progress = { phase: 'upload', name: f.relativePath, bytes: 0, total: f.size, index: i + 1, count: total }
+            for (let i = 0; i < total; i++) {
+                if (this.cancelRequested) { throw new Error('已取消') }
+                const f = items[i]
+                this.progress = { phase: 'upload', name: f.relPath, bytes: 0, total: f.size, index: i + 1, count: total }
                 this.lastMessage = ''
                 this.zone.run(() => this.sync())
-                const r = await eng.request('upload', {
-                    localPath: f.localPath,
-                    remoteDir,
-                    remoteName,
-                }, 0)
-                totalBytes += Number(r.bytes || f.size)
-                totalSeconds += Number(r.seconds || 0)
-                if (singleName) {
-                    this.lastMessage = `已上传 ${singleName} → ${r.remotePath || remoteDest}（${this.formatSize(r.bytes)}，${Number(r.seconds || 0).toFixed(1)}s）`
+                try {
+                    const r = await eng.request('upload', {
+                        localPath: f.localPath,
+                        remoteDir: f.remoteDir,
+                        remoteName: f.remoteName,
+                    }, 0)
+                    ok++
+                    totalBytes += Number(r.bytes || f.size)
+                    totalSeconds += Number(r.seconds || 0)
+                    if (singleName && total === 1) {
+                        this.lastMessage = `已上传 ${singleName} → ${r.remotePath || joinRemote(f.remoteDir, f.remoteName)}（${this.formatSize(r.bytes)}，${Number(r.seconds || 0).toFixed(1)}s）`
+                    }
+                } catch (e) {
+                    if (this.cancelRequested) { throw e }
+                    failures.push(`${f.relPath}（${errMsg(e)}）`)
                 }
             }
             if (!singleName) {
-                if (!files.length && folders.length === 1) {
+                if (!items.length && folders.length === 1) {
                     this.lastMessage = `已创建远端文件夹 ${folders[0]} → ${joinRemote(this.cwd || '/', folders[0])}`
-                } else if (folders.length === 1 && files.length >= 1) {
-                    this.lastMessage = `已上传文件夹 ${folders[0]}：${files.length} 个文件 → ${joinRemote(this.cwd || '/', folders[0])}（共 ${this.formatSize(totalBytes)}，${totalSeconds.toFixed(1)}s）`
+                } else if (folders.length === 1 && items.length >= 1) {
+                    this.lastMessage = `已上传文件夹 ${folders[0]}：${items.length} 个文件 → ${joinRemote(this.cwd || '/', folders[0])}（共 ${this.formatSize(totalBytes)}，${totalSeconds.toFixed(1)}s）`
                 } else if (folders.length) {
-                    this.lastMessage = `已上传 ${folders.length} 个文件夹（${files.length} 个文件）→ ${this.cwd || '/'}（共 ${this.formatSize(totalBytes)}，${totalSeconds.toFixed(1)}s）`
+                    this.lastMessage = `已上传 ${folders.length} 个文件夹（${items.length} 个文件）→ ${this.cwd || '/'}（共 ${this.formatSize(totalBytes)}，${totalSeconds.toFixed(1)}s）`
                 } else {
-                    this.lastMessage = `已上传 ${files.length} 个文件 → ${this.cwd || '/'}（共 ${this.formatSize(totalBytes)}，${totalSeconds.toFixed(1)}s）`
+                    this.lastMessage = `已上传 ${items.length} 个文件 → ${this.cwd || '/'}（共 ${this.formatSize(totalBytes)}，${totalSeconds.toFixed(1)}s）`
                 }
             }
             if (skipped) { this.lastMessage += `（已跳过 ${skipped} 个符号链接/特殊文件）` }
+            if (failures.length) {
+                this.opError = `有 ${failures.length} 个文件上传失败: ` + failures.join('；')
+            }
             this.progress = null
             await this.loadDir(this.cwd).catch(() => { /* handled */ })
         } catch (e) {
-            this.opError = '上传失败: ' + errMsg(e)
+            if (this.cancelRequested || errMsg(e) === '已取消') {
+                this.lastMessage = ok ? `已上传 ${ok}/${total} 个文件后取消` : '已取消上传'
+                if (failures.length) { this.opError = `有 ${failures.length} 个文件上传失败: ` + failures.join('；') }
+            } else {
+                this.opError = '上传失败: ' + errMsg(e)
+            }
         } finally {
             this.busy = false
             this.progress = null
+            this.cancelRequested = false
             this.dragging = false
+            this.uploadConflictDialog = null
             this.zone.run(() => this.sync())
         }
     }
@@ -1081,7 +2718,11 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
 
     percent (): number {
         const p = this.progress
-        if (!p || !p.total) { return 0 }
+        if (!p) { return 0 }
+        if (p.phase !== 'upload' && p.phase !== 'download') {
+            return p.count ? Math.min(100, Math.max(0, Math.round(((p.index || 0) * 100) / p.count))) : 0
+        }
+        if (!p.total) { return 0 }
         return Math.min(100, Math.max(0, Math.round(p.bytes * 100 / p.total)))
     }
 }
