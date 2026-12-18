@@ -1,6 +1,6 @@
 {
   "name": "tabby-ssh-transfer",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "description": "SSH transfer panel for Tabby: drag files or folders onto the panel to upload, click or multi-select files to download, right-click for rename, copy/move, delete, new file/folder, download, copy path and permissions, with configurable default remote path and quick commands, over the SSH shell channel",
   "keywords": [
     "tabby-plugin",

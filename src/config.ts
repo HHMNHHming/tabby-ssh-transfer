@@ -8,6 +8,13 @@ import { ConfigProvider } from 'tabby-core'
  */
 export type FileClickMode = 'single' | 'double' | 'none'
 
+/**
+ * Where a quick command is executed.
+ *   'panel'     run through the transfer engine and show the output in a result dialog
+ *   'terminal'  type the command into the current SSH terminal (output stays in the terminal)
+ */
+export type QuickCommandTarget = 'panel' | 'terminal'
+
 /** One entry in the quick-command list shown in the panel header. */
 export interface QuickCommand {
     /** Short label shown in the list. */
@@ -65,6 +72,8 @@ export interface SshTransferConfig {
     remoteStartPath: string
     /** Quick commands shown in the panel header. Built-in defaults plus any user commands. */
     quickCommands: QuickCommand[]
+    /** Where quick commands run: inside the panel (result dialog) or in the current SSH terminal. */
+    quickCommandTarget: QuickCommandTarget
 }
 
 export class SshTransferConfigProvider extends ConfigProvider {
@@ -78,6 +87,7 @@ export class SshTransferConfigProvider extends ConfigProvider {
             fileClickMode: 'single' as FileClickMode,
             remoteStartPath: '~',
             quickCommands: DEFAULT_QUICK_COMMANDS.map(c => ({ ...c })) as QuickCommand[],
+            quickCommandTarget: 'panel' as QuickCommandTarget,
             hosts: [] as string[],
         } as SshTransferConfig,
     }

@@ -89,7 +89,7 @@ function uniqueLocalDir (dir: string, name: string): string {
                 <button class="st-btn" title="刷新" [disabled]="!connected || busy" (click)="refresh()">
                     <i class="fas fa-sync-alt" [class.fa-spin]="loading"></i>
                 </button>
-                <button class="st-btn st-quick-btn" title="快捷命令（在当前目录执行）" [disabled]="!connected || busy || switching" (click)="openQuickMenu()">
+                <button class="st-btn st-quick-btn" [title]="quickTarget() === 'terminal' ? '快捷命令（在当前终端执行）' : '快捷命令（在当前目录执行）'" [disabled]="!canQuickCommand()" (click)="openQuickMenu()">
                     <i class="fas fa-bolt"></i>
                 </button>
                 <button class="st-btn st-pin-btn" title="取消钉住并收起面板" (click)="togglePin()">
@@ -391,7 +391,8 @@ function uniqueLocalDir (dir: string, name: string): string {
     <div class="st-modal-backdrop" *ngIf="quickMenuOpen" (click)="closeQuickMenu()">
         <div class="st-dialog st-dialog-wide" (click)="$event.stopPropagation()">
             <div class="st-dialog-title"><i class="fas fa-bolt"></i> 快捷命令 <span class="st-dialog-count">（{{quickCommands().length}} 条）</span></div>
-            <div class="st-dialog-file">在当前目录 {{cwd || '/'}} 执行；可在 设置 → SSH 快传 编辑命令</div>
+            <div class="st-dialog-file" *ngIf="quickTarget() === 'terminal'">将在当前 SSH 终端执行（命令直接输入到终端，输出留在终端）；可在 设置 → SSH 快传 编辑命令</div>
+            <div class="st-dialog-file" *ngIf="quickTarget() !== 'terminal'">在当前目录 {{cwd || '/'}} 执行；可在 设置 → SSH 快传 编辑命令</div>
             <div class="st-quick-list">
                 <button class="st-quick-item" *ngFor="let q of quickCommands(); trackBy: trackByQuick" (click)="runQuickCommand(q)" [title]="q.command">
                     <span class="st-quick-name"><i class="fas fa-terminal"></i> {{q.name}}</span>
@@ -411,7 +412,8 @@ function uniqueLocalDir (dir: string, name: string): string {
             <div class="st-dialog-title"><i class="fas fa-bolt"></i> 确认执行快捷命令</div>
             <div class="st-dialog-file">名称：{{quickConfirm.name}}</div>
             <pre class="st-quick-preview">{{quickConfirm.command}}</pre>
-            <div class="st-dialog-file">位置：{{cwd || '/'}}</div>
+            <div class="st-dialog-file" *ngIf="quickTarget() !== 'terminal'">位置：{{cwd || '/'}}</div>
+            <div class="st-dialog-file" *ngIf="quickTarget() === 'terminal'">位置：当前 SSH 终端（终端当前目录）</div>
             <div class="st-dialog-actions">
                 <button class="st-btn" (click)="cancelQuickConfirm()">取消</button>
                 <button class="st-btn st-primary" (click)="confirmQuickCommand()">执行</button>
@@ -949,9 +951,9 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
             agent: agent || undefined,
             resource: requested,
         })
-        eng.onEvent = (ev) => this.onEngineEvent(ev)
+        eng.onEvent = (ev) => { if (this.engine === eng) { this.onEngineEvent(ev) } }
         eng.onFatal = (msg) => this.zone.run(() => {
-            if (this.destroyed) { return }
+            if (this.destroyed || this.engine !== eng) { return }
             this.connected = false
             this.status = 'error'
             this.errorMessage = msg
@@ -2950,8 +2952,19 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         return `${index}|${q.name}|${q.command}`
     }
 
+    quickTarget (): 'panel' | 'terminal' {
+        return this.cfg().quickCommandTarget === 'terminal' ? 'terminal' : 'panel'
+    }
+
+    canQuickCommand (): boolean {
+        if (this.quickTarget() === 'terminal') {
+            return !!(this.pane && typeof this.pane.sendInput === 'function')
+        }
+        return this.connected && !this.busy && !this.switching && !this.loading
+    }
+
     openQuickMenu (): void {
-        if (!this.connected || this.busy || this.switching || this.loading) { return }
+        if (!this.canQuickCommand()) { return }
         this.contextMenu = null
         this.quickMenuOpen = true
         this.sync()
@@ -2963,7 +2976,7 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
     }
 
     runQuickCommand (q: QuickCommand): void {
-        if (!this.connected || this.busy || this.switching || this.loading) { return }
+        if (!this.canQuickCommand()) { return }
         this.quickMenuOpen = false
         this.contextMenu = null
         if (q.confirm) {
@@ -3013,6 +3026,10 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
     }
 
     private async executeQuickCommand (q: QuickCommand): Promise<void> {
+        if (this.quickTarget() === 'terminal') {
+            this.sendQuickCommandToTerminal(q)
+            return
+        }
         const eng = this.engine
         if (!eng || !this.connected || this.busy) { return }
         const cwd = this.cwd || '/'
@@ -3083,6 +3100,45 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         if (this.connected && this.status === 'ready' && this.engine === eng) {
             await this.loadDir(cwd).catch(() => { /* handled */ })
         }
+    }
+
+    private sendQuickCommandToTerminal (q: QuickCommand): void {
+        const pane: any = this.pane
+        if (!pane || typeof pane.sendInput !== 'function') {
+            this.opError = '当前终端不可用，无法发送快捷命令'
+            this.lastMessage = `快捷命令执行失败：${q.name}`
+            this.zone.run(() => this.sync())
+            return
+        }
+        this.opError = ''
+        this.contextMenu = null
+        this.quickMenuOpen = false
+        this.quickConfirm = null
+        this.quickResult = null
+        try {
+            pane.sendInput(q.command + '\r')
+        } catch (e) {
+            this.opError = '发送命令到终端失败: ' + errMsg(e)
+            this.lastMessage = `快捷命令执行失败：${q.name}`
+            this.zone.run(() => this.sync())
+            return
+        }
+        this.lastMessage = `已在当前终端执行快捷命令：${q.name}`
+        this.zone.run(() => this.sync())
+        // Give the terminal focus back so the output is visible and the user can keep typing.
+        setTimeout(() => this.focusTerminal(), 0)
+    }
+
+    private focusTerminal (): void {
+        const pane: any = this.pane
+        if (!pane) { return }
+        try {
+            const top: any = this.app.activeTab
+            if (top && typeof top.focus === 'function') {
+                top.focus(pane)
+            }
+        } catch { /* ignore */ }
+        try { pane.frontend?.focus?.() } catch { /* ignore */ }
     }
 
     formatSize (n: any): string {

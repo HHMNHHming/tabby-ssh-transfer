@@ -138,9 +138,27 @@ import { DEFAULT_QUICK_COMMANDS, QuickCommand } from './config'
 
             <div class="st-row">
                 <div class="st-label">
+                    <div class="st-name">执行方式</div>
+                    <div class="st-help">
+                        选择点击快捷命令后在哪里执行：<br>
+                        <b>面板内执行</b>：通过传输引擎在当前面板目录执行，结果显示在弹窗里，可查看退出码 / 耗时、复制输出，并支持超时与取消。<br>
+                        <b>当前终端执行</b>：直接把命令输入到当前 SSH 终端，由终端里的 shell 在当前目录执行，输出留在终端里，不弹出结果窗口。
+                    </div>
+                </div>
+                <div class="st-ctrl">
+                    <select class="st-input st-select" (change)="onQuickCommandTargetChange($event)">
+                        <option value="panel" [selected]="quickCommandTarget === 'panel'">面板内执行（结果弹窗）</option>
+                        <option value="terminal" [selected]="quickCommandTarget === 'terminal'">当前终端执行（直接输入到终端）</option>
+                    </select>
+                    <div class="st-hint">当前终端执行时，<code>confirm</code> 仍会先确认，<code>timeoutMs</code> 不生效（由终端控制）</div>
+                </div>
+            </div>
+
+            <div class="st-row">
+                <div class="st-label">
                     <div class="st-name">命令列表</div>
                     <div class="st-help">
-                        面板标题栏的闪电按钮会显示这些命令，点击后在当前远端目录执行并显示输出。<br>
+                        面板标题栏的闪电按钮会显示这些命令，点击后按上面的「执行方式」运行。<br>
                         每行一条：<code>名称 | 命令</code>。命令本身可以包含 <code>|</code> 管道，只按第一个
                         <code>|</code> 分割。内置命令已列出，可修改、删除或添加自己的命令；留空则没有快捷命令。<br>
                         高级选项（<code>confirm</code> 执行前确认、<code>timeoutMs</code> 超时毫秒）可在
@@ -388,6 +406,10 @@ export class TransferSettingsComponent {
         return typeof v === 'string' ? v : '~'
     }
 
+    get quickCommandTarget (): string {
+        return this.cfg().quickCommandTarget === 'terminal' ? 'terminal' : 'panel'
+    }
+
     get quickCommandsText (): string {
         const raw = this.cfg().quickCommands
         const list: QuickCommand[] = Array.isArray(raw) ? raw : DEFAULT_QUICK_COMMANDS
@@ -433,6 +455,12 @@ export class TransferSettingsComponent {
 
     onRemoteStartPathChange (ev: Event): void {
         this.cfg().remoteStartPath = (ev.target as HTMLInputElement).value.trim()
+        this.save()
+    }
+
+    onQuickCommandTargetChange (ev: Event): void {
+        const v = (ev.target as HTMLSelectElement).value
+        this.cfg().quickCommandTarget = v === 'terminal' ? 'terminal' : 'panel'
         this.save()
     }
 
