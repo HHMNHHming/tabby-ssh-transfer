@@ -101,7 +101,7 @@ function uniqueLocalDir (dir: string, name: string): string {
         <div class="st-bar" *ngIf="resourceOptions.length">
             <select class="st-select" [disabled]="busy || switching" (change)="onResourceChange($event)">
                 <option *ngIf="!resource" value="" [selected]="!resource">选择资源...</option>
-                <option *ngFor="let r of resourceOptions" [value]="r.index" [selected]="r.index === resource">{{r.index}} · {{r.name}} ({{r.ip}})</option>
+                <option *ngFor="let r of resourceOptions; trackBy: trackByResource" [value]="r.index" [selected]="r.index === resource">{{r.index}} · {{r.name}} ({{r.ip}})</option>
             </select>
         </div>
 
@@ -393,7 +393,7 @@ function uniqueLocalDir (dir: string, name: string): string {
             <div class="st-dialog-title"><i class="fas fa-bolt"></i> 快捷命令 <span class="st-dialog-count">（{{quickCommands().length}} 条）</span></div>
             <div class="st-dialog-file">在当前目录 {{cwd || '/'}} 执行；可在 设置 → SSH 快传 编辑命令</div>
             <div class="st-quick-list">
-                <button class="st-quick-item" *ngFor="let q of quickCommands()" (click)="runQuickCommand(q)" [title]="q.command">
+                <button class="st-quick-item" *ngFor="let q of quickCommands(); trackBy: trackByQuick" (click)="runQuickCommand(q)" [title]="q.command">
                     <span class="st-quick-name"><i class="fas fa-terminal"></i> {{q.name}}</span>
                     <code class="st-quick-cmd">{{q.command}}</code>
                 </button>
@@ -2936,6 +2936,18 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
                 confirm: !!q.confirm,
                 timeoutMs: q.timeoutMs ? Number(q.timeoutMs) : undefined,
             }))
+    }
+
+    trackByResource (index: number, r: TransferResource): string {
+        // resourceOptions is a getter that returns fresh objects on every change
+        // detection cycle; keep the option DOM stable while the select is open.
+        return String(r.index)
+    }
+
+    trackByQuick (index: number, q: QuickCommand): string {
+        // quickCommands() rebuilds its array on every change detection cycle, so
+        // without a stable identity Angular would recreate the buttons mid-click.
+        return `${index}|${q.name}|${q.command}`
     }
 
     openQuickMenu (): void {

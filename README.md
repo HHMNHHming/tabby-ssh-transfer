@@ -2,7 +2,7 @@
 
 在 Tabby 的 SSH 标签页右侧加一个「SSH 快传」面板：**把文件或文件夹拖到面板上即可上传，点击文件即可下载，也可以多选文件批量下载；右键文件/文件夹或空白处可以使用重命名、复制/移动、删除、新建、权限、下载、复制路径等操作**，不用依赖 SFTP。适用于 SSHD 只开放交互式 shell 的堡垒机，也适用于普通 SSH 主机。
 
-- 版本：0.8.0
+- 版本：0.8.1
 - 平台：macOS（暂不支持 Windows / Linux）
 - 已验证：Tabby 1.0.238（macOS arm64）；交互式 shell 堡垒机模式；普通 SSH shell 直连模式
 - 不再需要系统里安装 Node.js：传输引擎已打包进插件
@@ -52,11 +52,11 @@
 
 ### 方式二：离线包安装（无需联网）
 
-使用者拿到 `tabby-ssh-transfer-0.8.0.zip`：
+使用者拿到 `tabby-ssh-transfer-0.8.1.zip`：
 
 ```bash
-unzip tabby-ssh-transfer-0.8.0.zip
-cd tabby-ssh-transfer-0.8.0
+unzip tabby-ssh-transfer-0.8.1.zip
+cd tabby-ssh-transfer-0.8.1
 ./install.sh
 ```
 
@@ -222,7 +222,7 @@ cd tabby-ssh-transfer
 npm install --cache "$PWD/.npmcache" --no-audit --no-fund
 npm run typecheck
 npm run build          # dist/index.js
-npm run package        # 生成 dist-offline/tabby-ssh-transfer-0.8.0.zip（含安装/回退脚本）
+npm run package        # 生成 dist-offline/tabby-ssh-transfer-0.8.1.zip（含安装/回退脚本）
 ```
 
 CI：`.github/workflows/ci.yml` 在 push 到 `main` 或 Pull Request 时自动执行 typecheck、build、直连模式测试与 npm 包内容检查。
