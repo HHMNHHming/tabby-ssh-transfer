@@ -7,6 +7,7 @@ import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 import { EngineClient, TransferResource } from './engine-client'
+import { DEFAULT_QUICK_COMMANDS, QuickCommand } from './config'
 
 interface Entry {
     type: string
@@ -69,7 +70,7 @@ function uniqueLocalDir (dir: string, name: string): string {
          (dragenter)="onDragEnter($event)" (dragover)="onDragOver($event)"
          (dragleave)="onDragLeave($event)" (drop)="onDrop($event)">
         <div class="st-head">
-            <div class="st-title">
+            <div class="st-title" [title]="'SSH 快传' + (connected ? (direct ? ' · 直连 ' + hostLabel : (resource ? ' · 资源 ' + resource : '')) : '')">
                 <i class="fas fa-exchange-alt"></i> SSH 快传
                 <span class="st-sub" *ngIf="connected && direct">直连 {{hostLabel}}</span>
                 <span class="st-sub" *ngIf="connected && !direct && resource">资源 {{resource}}</span>
@@ -87,6 +88,9 @@ function uniqueLocalDir (dir: string, name: string): string {
                 </button>
                 <button class="st-btn" title="刷新" [disabled]="!connected || busy" (click)="refresh()">
                     <i class="fas fa-sync-alt" [class.fa-spin]="loading"></i>
+                </button>
+                <button class="st-btn st-quick-btn" title="快捷命令（在当前目录执行）" [disabled]="!connected || busy || switching" (click)="openQuickMenu()">
+                    <i class="fas fa-bolt"></i>
                 </button>
                 <button class="st-btn st-pin-btn" title="取消钉住并收起面板" (click)="togglePin()">
                     <i class="fas fa-thumbtack"></i>
@@ -383,6 +387,57 @@ function uniqueLocalDir (dir: string, name: string): string {
             </div>
         </div>
     </div>
+    <!-- quick commands -->
+    <div class="st-modal-backdrop" *ngIf="quickMenuOpen" (click)="closeQuickMenu()">
+        <div class="st-dialog st-dialog-wide" (click)="$event.stopPropagation()">
+            <div class="st-dialog-title"><i class="fas fa-bolt"></i> 快捷命令 <span class="st-dialog-count">（{{quickCommands().length}} 条）</span></div>
+            <div class="st-dialog-file">在当前目录 {{cwd || '/'}} 执行；可在 设置 → SSH 快传 编辑命令</div>
+            <div class="st-quick-list">
+                <button class="st-quick-item" *ngFor="let q of quickCommands()" (click)="runQuickCommand(q)" [title]="q.command">
+                    <span class="st-quick-name"><i class="fas fa-terminal"></i> {{q.name}}</span>
+                    <code class="st-quick-cmd">{{q.command}}</code>
+                </button>
+                <div class="st-dialog-item" *ngIf="!quickCommands().length">还没有快捷命令，请到 设置 → SSH 快传 添加。</div>
+            </div>
+            <div class="st-dialog-actions">
+                <button class="st-btn" (click)="closeQuickMenu()">关闭</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- quick command confirmation -->
+    <div class="st-modal-backdrop" *ngIf="quickConfirm" (click)="cancelQuickConfirm()">
+        <div class="st-dialog" (click)="$event.stopPropagation()">
+            <div class="st-dialog-title"><i class="fas fa-bolt"></i> 确认执行快捷命令</div>
+            <div class="st-dialog-file">名称：{{quickConfirm.name}}</div>
+            <pre class="st-quick-preview">{{quickConfirm.command}}</pre>
+            <div class="st-dialog-file">位置：{{cwd || '/'}}</div>
+            <div class="st-dialog-actions">
+                <button class="st-btn" (click)="cancelQuickConfirm()">取消</button>
+                <button class="st-btn st-primary" (click)="confirmQuickCommand()">执行</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- quick command output -->
+    <div class="st-modal-backdrop" *ngIf="quickResult" (click)="closeQuickResult()">
+        <div class="st-dialog st-dialog-wide" (click)="$event.stopPropagation()">
+            <div class="st-dialog-title">
+                <i class="fas fa-terminal"></i> {{quickResult.name}}
+                <span class="st-dialog-count" *ngIf="quickResult.exitCode !== null">（退出码 {{quickResult.exitCode}}）</span>
+                <span class="st-dialog-count">（{{quickResult.seconds.toFixed(1)}}s）</span>
+            </div>
+            <div class="st-dialog-file">命令：{{quickResult.command}}</div>
+            <div class="st-dialog-file">位置：{{quickResult.cwd}}</div>
+            <pre class="st-quick-output">{{quickResult.output || '（无输出）'}}</pre>
+            <div class="st-dialog-warn" *ngIf="quickResult.truncated">输出过长，已截断（最多显示 256 KB）。</div>
+            <div class="st-status st-err" *ngIf="quickResult.error">{{quickResult.error}}</div>
+            <div class="st-dialog-actions">
+                <button class="st-btn" (click)="copyQuickOutput()"><i class="fas fa-copy"></i> 复制输出</button>
+                <button class="st-btn st-primary" (click)="closeQuickResult()">关闭</button>
+            </div>
+        </div>
+    </div>
     `,
     styles: [`
         :host { display: block; height: 100%; min-height: 0; }
@@ -544,6 +599,32 @@ function uniqueLocalDir (dir: string, name: string): string {
         .st-dir-item { cursor: pointer; }
         .st-dir-item:hover { background: var(--theme-bg-more-2, #3a3d41); }
         .st-perm-specials { display: flex; gap: 14px; flex-wrap: wrap; }
+        .st-quick-list { max-height: 320px; overflow: auto; display: flex; flex-direction: column; gap: 4px; }
+        .st-quick-item {
+            display: flex; flex-direction: column; align-items: stretch; gap: 2px; text-align: left;
+            padding: 6px 8px; border: 1px solid var(--theme-bg-more-2, #3a3d41); border-radius: 6px;
+            background: var(--theme-bg-more, #2a2c2e); color: var(--theme-fg, #e5e5e5); cursor: pointer;
+            font-family: inherit; font-size: 12px;
+        }
+        .st-quick-item:hover:not(:disabled) { border-color: var(--theme-primary, #3b82f6); }
+        .st-quick-name { font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+        .st-quick-name i { color: var(--theme-primary, #3b82f6); }
+        .st-quick-cmd {
+            font-size: 11px; opacity: .65; white-space: pre-wrap; word-break: break-all;
+            font-family: 'Source Code Pro', ui-monospace, monospace;
+        }
+        .st-quick-preview {
+            margin: 0; padding: 8px 10px; background: var(--theme-bg, #1d1f21);
+            border: 1px solid var(--theme-bg-more-2, #3a3d41); border-radius: 6px;
+            font-family: 'Source Code Pro', ui-monospace, monospace; font-size: 11px;
+            white-space: pre-wrap; word-break: break-all; max-height: 160px; overflow: auto;
+        }
+        .st-quick-output {
+            margin: 0; padding: 8px 10px; background: var(--theme-bg, #1d1f21);
+            border: 1px solid var(--theme-bg-more-2, #3a3d41); border-radius: 6px;
+            font-family: 'Source Code Pro', ui-monospace, monospace; font-size: 11px; line-height: 1.5;
+            white-space: pre-wrap; word-break: break-all; max-height: 45vh; overflow: auto;
+        }
     `],
 })
 export class TransferPanelComponent implements OnInit, OnDestroy {
@@ -640,6 +721,21 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
     } | null = null
     /** Remote directory picker for the copy/move destination. */
     dirPicker: { path: string, entries: { name: string }[], loading: boolean, error: string } | null = null
+    /** Quick command picker modal. */
+    quickMenuOpen = false
+    /** Confirmation prompt for a quick command marked confirm:true. */
+    quickConfirm: { name: string, command: string, timeoutMs?: number } | null = null
+    /** Output of the last quick command, shown in a modal. */
+    quickResult: {
+        name: string
+        command: string
+        cwd: string
+        output: string
+        error: string
+        exitCode: number | null
+        seconds: number
+        truncated: boolean
+    } | null = null
     readonly permClasses = [{ key: 'u', label: '所有者' }, { key: 'g', label: '所属组' }, { key: 'o', label: '其他用户' }]
     readonly permBits = [{ bit: 4, label: '读' }, { bit: 2, label: '写' }, { bit: 1, label: '执行' }]
     readonly permSpecials = [{ key: 's', bit: 0o4000, label: 'Setuid' }, { key: 'g', bit: 0o2000, label: 'Setgid' }, { key: 't', bit: 0o1000, label: 'Sticky' }]
@@ -748,6 +844,9 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         this.permDialog = null
         this.uploadConflictDialog = null
         this.dirPicker = null
+        this.quickMenuOpen = false
+        this.quickConfirm = null
+        this.quickResult = null
         this.busy = false
         this.cancelRequested = false
         this.cwd = ''
@@ -926,14 +1025,15 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
                         this.resource = ev.resource || this.resource
                         this.wantResource = this.resource
                     }
-                    this.cwd = ev.cwd || '/'
-                    this.pathInput = this.cwd
+                    const fallback = ev.cwd || '/'
+                    this.cwd = fallback
+                    this.pathInput = fallback
                     this.connected = true
                     this.status = 'ready'
                     this.errorMessage = ''
                     this.loading = true
                     this.sync()
-                    this.loadDir(this.cwd).catch(() => { /* handled inside */ })
+                    void this.applyStartPath(fallback).catch(() => { /* handled inside */ })
                     break
                 }
                 case 'progress': {
@@ -1205,7 +1305,7 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
     }
 
     private dialogOpen (): boolean {
-        return !!(this.renameTarget || this.inputDialog || this.deleteDialog || this.conflictDialog || this.uploadConflictDialog || this.permDialog || this.dirPicker)
+        return !!(this.renameTarget || this.inputDialog || this.deleteDialog || this.conflictDialog || this.uploadConflictDialog || this.permDialog || this.dirPicker || this.quickMenuOpen || this.quickConfirm || this.quickResult)
     }
 
     private menuHeight (menu: { x: number, y: number, entry: Entry | null }): number {
@@ -2140,7 +2240,13 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
     @HostListener('document:keydown', ['$event'])
     onDocumentKeydown (ev: KeyboardEvent): void {
         if (ev.key === 'Escape') {
-            if (this.dirPicker) {
+            if (this.quickConfirm) {
+                this.cancelQuickConfirm()
+            } else if (this.quickMenuOpen) {
+                this.closeQuickMenu()
+            } else if (this.quickResult) {
+                this.closeQuickResult()
+            } else if (this.dirPicker) {
                 this.cancelDirPicker()
             } else if (this.renameTarget) {
                 if (!this.renaming) { this.cancelRename() }
@@ -2212,6 +2318,7 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
             case 'chmod': return '权限'
             case 'tar': return '打包'
             case 'extract': return '解压'
+            case 'exec': return '执行'
             default: return phase || ''
         }
     }
@@ -2763,6 +2870,207 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
             }
         } catch { /* ignore */ }
         return (f as any).path || ''
+    }
+
+    private resolveRemoteStart (raw: string, home: string): string {
+        const p = String(raw || '').trim()
+        if (!p) { return '' }
+        const h = home || '/'
+        if (p === '~') { return h }
+        if (p.startsWith('~/')) {
+            return joinRemote(h, p.slice(2).replace(/^\/+/, ''))
+        }
+        if (p.startsWith('~')) {
+            throw new Error('不支持 ~用户名 形式，请使用 ~ 或绝对路径')
+        }
+        if (p.startsWith('/')) { return path.posix.normalize(p) }
+        // Relative paths are resolved against the remote home directory.
+        return joinRemote(h, p)
+    }
+
+    /** After the remote shell is ready, enter the configured default directory (if any). */
+    private async applyStartPath (fallback: string): Promise<void> {
+        const eng = this.engine
+        if (!eng) { return }
+        const seq = this.startSeq
+        const base = fallback || '/'
+        let target = base
+        let warning = ''
+        const raw = String(this.cfg().remoteStartPath ?? '~').trim()
+        if (raw) {
+            try {
+                let home = ''
+                if (raw === '~' || raw.startsWith('~/') || !raw.startsWith('/')) {
+                    const h = await eng.request('home', {}, 30000)
+                    home = String(h?.home || '') || '/'
+                }
+                const resolved = this.resolveRemoteStart(raw, home)
+                if (!resolved) { throw new Error('路径为空') }
+                const st = await eng.request('stat', { path: resolved }, 60000)
+                if (!st || !st.exists) { throw new Error('目录不存在') }
+                if (!st.isDir) { throw new Error('不是目录') }
+                target = resolved
+            } catch (e) {
+                warning = `默认路径不可用（${raw}）：${errMsg(e)}，已回到 ${base}`
+            }
+        }
+        if (this.destroyed || this.engine !== eng || seq !== this.startSeq || this.cwd !== base) { return }
+        this.cwd = target
+        this.pathInput = target
+        this.loading = true
+        await this.loadDir(target).catch(() => { /* handled inside */ })
+        if (warning && this.engine === eng && seq === this.startSeq) {
+            this.opError = warning
+            this.zone.run(() => this.sync())
+        }
+    }
+
+    quickCommands (): QuickCommand[] {
+        const raw = this.cfg().quickCommands
+        const list: QuickCommand[] = Array.isArray(raw) ? raw : DEFAULT_QUICK_COMMANDS
+        return list
+            .filter((q: any) => q && typeof q.name === 'string' && typeof q.command === 'string' && q.command.trim())
+            .map((q: any) => ({
+                name: q.name,
+                command: q.command,
+                confirm: !!q.confirm,
+                timeoutMs: q.timeoutMs ? Number(q.timeoutMs) : undefined,
+            }))
+    }
+
+    openQuickMenu (): void {
+        if (!this.connected || this.busy || this.switching || this.loading) { return }
+        this.contextMenu = null
+        this.quickMenuOpen = true
+        this.sync()
+    }
+
+    closeQuickMenu (): void {
+        this.quickMenuOpen = false
+        this.sync()
+    }
+
+    runQuickCommand (q: QuickCommand): void {
+        if (!this.connected || this.busy || this.switching || this.loading) { return }
+        this.quickMenuOpen = false
+        this.contextMenu = null
+        if (q.confirm) {
+            this.quickConfirm = { name: q.name, command: q.command, timeoutMs: q.timeoutMs }
+            this.sync()
+            return
+        }
+        void this.executeQuickCommand(q)
+    }
+
+    cancelQuickConfirm (): void {
+        this.quickConfirm = null
+        this.sync()
+    }
+
+    confirmQuickCommand (): void {
+        const q = this.quickConfirm
+        this.quickConfirm = null
+        if (q) { void this.executeQuickCommand({ name: q.name, command: q.command, timeoutMs: q.timeoutMs }) }
+    }
+
+    closeQuickResult (): void {
+        this.quickResult = null
+        this.sync()
+    }
+
+    async copyQuickOutput (): Promise<void> {
+        const text = this.quickResult?.output || ''
+        if (!text) { return }
+        let copied = false
+        try {
+            await navigator.clipboard.writeText(text)
+            copied = true
+        } catch { /* try Electron clipboard */ }
+        if (!copied) {
+            try {
+                // eslint-disable-next-line @typescript-eslint/no-var-requires
+                const electron = require('electron')
+                electron.clipboard.writeText(text)
+                copied = true
+            } catch (e) {
+                this.opError = '复制输出失败: ' + errMsg(e)
+            }
+        }
+        if (copied) { this.lastMessage = '已复制命令输出' }
+        this.sync()
+    }
+
+    private async executeQuickCommand (q: QuickCommand): Promise<void> {
+        const eng = this.engine
+        if (!eng || !this.connected || this.busy) { return }
+        const cwd = this.cwd || '/'
+        const timeoutMs = Math.max(1000, Math.min(3600000, Number(q.timeoutMs) || 60000))
+        const maxBytes = 262144
+        const token = 'QFT_RC_' + crypto.randomBytes(4).toString('hex') + '_'
+        // Run in a subshell so `cd` and `exit` inside the command cannot disturb the
+        // panel's shell; capture the exit status and cap the output at 256 KB.
+        const inner = `( cd -- ${shellQuote(cwd)} && eval ${shellQuote(q.command)}; echo "${token}$?" ) 2>&1 | head -c ${maxBytes}`
+        this.busy = true
+        this.cancelRequested = false
+        this.opError = ''
+        this.contextMenu = null
+        this.quickMenuOpen = false
+        this.quickConfirm = null
+        this.quickResult = null
+        this.progress = { phase: 'exec', name: q.name, bytes: 0, total: 0, index: 0, count: 1 }
+        this.lastMessage = `正在执行快捷命令：${q.name}...`
+        this.zone.run(() => this.sync())
+        const started = Date.now()
+        try {
+            const raw = String(await eng.request('exec', { cmd: inner, timeoutMs }, 0) ?? '')
+            let exitCode: number | null = null
+            let text = raw
+            const m = raw.match(new RegExp(token + '(\\d+)'))
+            if (m) {
+                exitCode = Number(m[1])
+                text = raw.replace(m[0], '')
+            }
+            text = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\s+$/, '')
+            const truncated = exitCode === null && raw.length >= maxBytes - 8
+            this.quickResult = {
+                name: q.name,
+                command: q.command,
+                cwd,
+                output: text,
+                error: '',
+                exitCode,
+                seconds: (Date.now() - started) / 1000,
+                truncated,
+            }
+            this.lastMessage = `已执行快捷命令：${q.name}${exitCode !== null ? `（退出码 ${exitCode}）` : ''}`
+        } catch (e) {
+            if (this.cancelRequested || errMsg(e) === '已取消') {
+                this.lastMessage = `已取消快捷命令：${q.name}`
+            } else {
+                if (errMsg(e) === '命令执行超时') {
+                    try { eng.cancel('命令执行超时') } catch { /* ignore */ }
+                }
+                this.quickResult = {
+                    name: q.name,
+                    command: q.command,
+                    cwd,
+                    output: '',
+                    error: '执行失败: ' + errMsg(e),
+                    exitCode: null,
+                    seconds: (Date.now() - started) / 1000,
+                    truncated: false,
+                }
+                this.lastMessage = `快捷命令执行失败：${q.name}`
+            }
+        } finally {
+            this.busy = false
+            this.cancelRequested = false
+            this.progress = null
+            this.zone.run(() => this.sync())
+        }
+        if (this.connected && this.status === 'ready' && this.engine === eng) {
+            await this.loadDir(cwd).catch(() => { /* handled */ })
+        }
     }
 
     formatSize (n: any): string {

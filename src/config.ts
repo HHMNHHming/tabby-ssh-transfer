@@ -8,6 +8,27 @@ import { ConfigProvider } from 'tabby-core'
  */
 export type FileClickMode = 'single' | 'double' | 'none'
 
+/** One entry in the quick-command list shown in the panel header. */
+export interface QuickCommand {
+    /** Short label shown in the list. */
+    name: string
+    /** Shell command executed in the panel's current remote directory. */
+    command: string
+    /** Ask for confirmation before running. */
+    confirm?: boolean
+    /** Per-command timeout in milliseconds (default 60000, max 3600000). */
+    timeoutMs?: number
+}
+
+/** Built-in quick commands. Users can edit or remove them in Settings; they are plain config defaults. */
+export const DEFAULT_QUICK_COMMANDS: QuickCommand[] = [
+    { name: '查看磁盘', command: 'df -h' },
+    { name: '查看内存', command: 'free -h' },
+    { name: '查看进程', command: 'ps aux --sort=-%cpu | head -20' },
+    { name: '目录大小', command: 'du -sh * 2>/dev/null | sort -h' },
+    { name: '查看端口', command: 'ss -lntp 2>/dev/null || netstat -lntp 2>/dev/null' },
+]
+
 /**
  * Configuration for the SSH transfer panel.
  *
@@ -36,6 +57,14 @@ export interface SshTransferConfig {
     downloadDir: string
     /** How a left click on a file behaves: single click download, double click download, or no left-click download. */
     fileClickMode: FileClickMode
+    /**
+     * Remote directory to enter right after connecting. '~' (default) means the remote
+     * user's home directory; '~/sub' and absolute paths are supported. Empty string
+     * keeps whatever directory the remote shell starts in.
+     */
+    remoteStartPath: string
+    /** Quick commands shown in the panel header. Built-in defaults plus any user commands. */
+    quickCommands: QuickCommand[]
 }
 
 export class SshTransferConfigProvider extends ConfigProvider {
@@ -47,6 +76,8 @@ export class SshTransferConfigProvider extends ConfigProvider {
             defaultResource: '2',
             downloadDir: '~/Downloads',
             fileClickMode: 'single' as FileClickMode,
+            remoteStartPath: '~',
+            quickCommands: DEFAULT_QUICK_COMMANDS.map(c => ({ ...c })) as QuickCommand[],
             hosts: [] as string[],
         } as SshTransferConfig,
     }

@@ -1,6 +1,7 @@
 import { Component, Inject } from '@angular/core'
 import { ConfigService } from 'tabby-core'
 import { SettingsTabProvider } from 'tabby-settings'
+import { DEFAULT_QUICK_COMMANDS, QuickCommand } from './config'
 
 /**
  * Settings → SSH 快传.
@@ -69,6 +70,23 @@ import { SettingsTabProvider } from 'tabby-settings'
 
             <div class="st-row">
                 <div class="st-label">
+                    <div class="st-name">默认远程路径</div>
+                    <div class="st-help">
+                        连接成功后自动进入的远端目录。默认 <code>~</code>（远端主目录），支持
+                        <code>~</code>、<code>~/子目录</code> 和绝对路径；留空则保持远端登录后的默认目录。
+                        目录不存在或不是目录时会回到远端默认目录并给出提示。
+                    </div>
+                </div>
+                <div class="st-ctrl">
+                    <input class="st-input" type="text" spellcheck="false"
+                           [value]="remoteStartPath" (change)="onRemoteStartPathChange($event)"
+                           placeholder="~">
+                    <div class="st-hint">仅在连接 / 重连 / 切换资源时生效，不会打断你手动浏览的目录</div>
+                </div>
+            </div>
+
+            <div class="st-row">
+                <div class="st-label">
                     <div class="st-name">点击文件时</div>
                     <div class="st-help">
                         用触控板时左键 / 右键容易点混，可以改成「双击下载」或「仅右键菜单下载」，避免单击误触直接下载。
@@ -111,6 +129,29 @@ import { SettingsTabProvider } from 'tabby-settings'
                 <div class="st-ctrl">
                     <input class="st-input" type="text" spellcheck="false"
                            [value]="defaultResource" (change)="onDefaultResourceChange($event)">
+                </div>
+            </div>
+        </div>
+
+        <div class="st-card">
+            <div class="st-section-title">快捷命令</div>
+
+            <div class="st-row">
+                <div class="st-label">
+                    <div class="st-name">命令列表</div>
+                    <div class="st-help">
+                        面板标题栏的闪电按钮会显示这些命令，点击后在当前远端目录执行并显示输出。<br>
+                        每行一条：<code>名称 | 命令</code>。命令本身可以包含 <code>|</code> 管道，只按第一个
+                        <code>|</code> 分割。内置命令已列出，可修改、删除或添加自己的命令；留空则没有快捷命令。<br>
+                        高级选项（<code>confirm</code> 执行前确认、<code>timeoutMs</code> 超时毫秒）可在
+                        <code>config.yaml</code> 的 <code>sshTransfer.quickCommands</code> 中设置。
+                    </div>
+                </div>
+                <div class="st-ctrl">
+                    <textarea class="st-input st-textarea" rows="9" spellcheck="false"
+                              [value]="quickCommandsText" (change)="onQuickCommandsChange($event)"
+                              placeholder="查看磁盘 | df -h&#10;查看进程 | ps aux | head -20"></textarea>
+                    <div class="st-hint">修改后下次打开快捷命令列表即生效</div>
                 </div>
             </div>
         </div>
@@ -342,6 +383,20 @@ export class TransferSettingsComponent {
         return v === 'double' || v === 'none' ? v : 'single'
     }
 
+    get remoteStartPath (): string {
+        const v = this.cfg().remoteStartPath
+        return typeof v === 'string' ? v : '~'
+    }
+
+    get quickCommandsText (): string {
+        const raw = this.cfg().quickCommands
+        const list: QuickCommand[] = Array.isArray(raw) ? raw : DEFAULT_QUICK_COMMANDS
+        return list
+            .filter((q: any) => q && typeof q.name === 'string' && typeof q.command === 'string' && q.command.trim())
+            .map((q: any) => `${q.name} | ${q.command}`)
+            .join('\n')
+    }
+
     private save (): void {
         Promise.resolve(this.config.save()).catch(() => { /* logged by Tabby */ })
     }
@@ -373,6 +428,39 @@ export class TransferSettingsComponent {
     onFileClickModeChange (ev: Event): void {
         const v = (ev.target as HTMLSelectElement).value
         this.cfg().fileClickMode = v === 'double' || v === 'none' ? v : 'single'
+        this.save()
+    }
+
+    onRemoteStartPathChange (ev: Event): void {
+        this.cfg().remoteStartPath = (ev.target as HTMLInputElement).value.trim()
+        this.save()
+    }
+
+    onQuickCommandsChange (ev: Event): void {
+        const raw = (ev.target as HTMLTextAreaElement).value
+        const old = new Map<string, QuickCommand>()
+        const current = this.cfg().quickCommands
+        if (Array.isArray(current)) {
+            for (const q of current) {
+                if (q && typeof q.name === 'string') { old.set(q.name, q) }
+            }
+        }
+        const list: QuickCommand[] = []
+        for (const line of raw.split(/\r?\n/)) {
+            const text = line.trim()
+            if (!text) { continue }
+            const idx = text.indexOf('|')
+            let name = idx >= 0 ? text.slice(0, idx).trim() : ''
+            const command = idx >= 0 ? text.slice(idx + 1).trim() : text
+            if (!command) { continue }
+            if (!name) { name = command }
+            const prev = old.get(name)
+            const item: QuickCommand = { name, command }
+            if (prev?.confirm) { item.confirm = true }
+            if (prev?.timeoutMs) { item.timeoutMs = prev.timeoutMs }
+            list.push(item)
+        }
+        this.cfg().quickCommands = list
         this.save()
     }
 

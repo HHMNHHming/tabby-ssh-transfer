@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the plugin and assemble the offline zip:
 #   dist-offline/tabby-ssh-transfer-<version>.zip
-# The zip contains: package.json, dist/index.js, README.md, install.sh, rollback.sh
+# The zip contains: package.json, dist/index.js, README.md, CHANGELOG.md, install.sh, rollback.sh
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -22,7 +22,7 @@ ZIP="$STAGE_ROOT/$NAME.zip"
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE/dist"
-cp package.json README.md install.sh rollback.sh "$STAGE/"
+cp package.json README.md CHANGELOG.md install.sh rollback.sh "$STAGE/"
 cp dist/index.js "$STAGE/dist/index.js"
 chmod +x "$STAGE/install.sh" "$STAGE/rollback.sh"
 

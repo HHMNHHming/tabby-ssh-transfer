@@ -89,6 +89,7 @@ mkdir -p "$PLUGINS/$NEW_NAME/dist"
 cp "$HERE/package.json" "$PLUGINS/$NEW_NAME/package.json"
 cp "$HERE/dist/index.js" "$PLUGINS/$NEW_NAME/dist/index.js"
 cp "$HERE/README.md" "$PLUGINS/$NEW_NAME/README.md" 2>/dev/null || true
+cp "$HERE/CHANGELOG.md" "$PLUGINS/$NEW_NAME/CHANGELOG.md" 2>/dev/null || true
 
 # Keep a rollback script next to the Tabby data directory so it stays reachable even if
 # the extracted installer folder is deleted.
