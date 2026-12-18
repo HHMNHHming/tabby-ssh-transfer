@@ -120,9 +120,11 @@ function uniqueLocalDir (dir: string, name: string): string {
                 <i class="fas fa-level-up-alt"></i><span class="st-name">..</span>
             </div>
             <div class="st-row" *ngFor="let e of entries" (click)="onEntryClick(e)"
+                 (dblclick)="onEntryDoubleClick(e)"
                  (contextmenu)="onRowContextMenu($event, e)"
                  [class.st-selected]="multiSelect && isSelected(e)"
-                 [title]="e.type === 'd' ? '点击进入目录，右键更多操作' : (multiSelect ? '点击选择/取消选择，右键更多操作' : '点击下载到本地 ' + (cfg().downloadDir || '~/Downloads') + '，右键更多操作')">
+                 [class.st-active]="!multiSelect && activeName === e.name"
+                 [title]="rowTitle(e)">
                 <i class="fas st-check" *ngIf="multiSelect && e.type !== 'd'" [ngClass]="isSelected(e) ? 'fa-check-square' : 'fa-square'"></i>
                 <i class="fas st-check" *ngIf="multiSelect && e.type === 'd'"></i>
                 <i class="fas" [ngClass]="e.type === 'd' ? 'fa-folder' : 'fa-file'"></i>
@@ -173,7 +175,7 @@ function uniqueLocalDir (dir: string, name: string): string {
             <div class="st-status st-err" *ngIf="opError">{{opError}}</div>
             <div class="st-status" *ngIf="lastMessage">{{lastMessage}}</div>
             <div class="st-hint" *ngIf="connected">
-                点击文件下载到 {{cfg().downloadDir || '~/Downloads'}} · 右键文件/文件夹有更多操作 · 拖拽本地文件或文件夹到此处上传到 {{cwd || '/'}} · 「多选」可批量下载
+                {{clickHint()}} · 右键文件/文件夹有更多操作 · 拖拽本地文件或文件夹到此处上传到 {{cwd || '/'}} · 「多选」可批量下载
             </div>
             <div class="st-hint" *ngIf="status === 'error'">
                 <button class="st-link" (click)="reconnect()">重试连接</button>
@@ -438,6 +440,7 @@ function uniqueLocalDir (dir: string, name: string): string {
         .st-row { display: flex; align-items: center; gap: 6px; padding: 4px 6px; border-radius: 4px; cursor: pointer; white-space: nowrap; }
         .st-row:hover { background: var(--theme-bg-more-2, #3a3d41); }
         .st-row.st-selected { background: color-mix(in srgb, var(--theme-primary, #3b82f6) 24%, transparent); }
+        .st-row.st-active { background: color-mix(in srgb, var(--theme-primary, #3b82f6) 18%, transparent); }
         .st-row i { flex: none; width: 14px; text-align: center; color: var(--theme-secondary, #9aa0a6); }
         .st-row i.st-check { color: var(--theme-secondary, #9aa0a6); opacity: .75; }
         .st-row.st-selected i.st-check { color: var(--theme-primary, #3b82f6); opacity: 1; }
@@ -573,6 +576,8 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
     dragging = false
     multiSelect = false
     selected = new Set<string>()
+    /** File highlighted by a single left click in double-click / right-click-only modes. */
+    activeName: string | null = null
     progress: { phase: string, name: string, bytes: number, total: number, index?: number, count?: number } | null = null
 
     /** Right-click menu state: entry set for a row, null when the empty area (current folder) was clicked. */
@@ -663,10 +668,16 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         this.pinned = this.cfg().pinned !== false
         this.configSub = this.config.changed$?.subscribe?.(() => {
             const p = this.cfg().pinned !== false
+            let changed = false
             if (p !== this.pinned) {
                 this.pinned = p
-                this.zone.run(() => this.sync())
+                changed = true
             }
+            if (this.activeName && this.fileClickMode() === 'single') {
+                this.activeName = null
+                changed = true
+            }
+            if (changed) { this.zone.run(() => this.sync()) }
         })
         this.resource = this.cfg().defaultResource || ''
         this.wantResource = this.resource
@@ -725,6 +736,7 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         this.resources = []
         this.multiSelect = false
         this.selected.clear()
+        this.activeName = null
         this.contextMenu = null
         this.renameTarget = null
         this.renameValue = ''
@@ -1019,6 +1031,9 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
             this.cwd = r.path || p
             this.pathInput = this.cwd
             this.entries = r.entries || []
+            if (this.activeName && !this.entries.some(e => e.type !== 'd' && e.name === this.activeName)) {
+                this.activeName = null
+            }
             if (this.multiSelect) {
                 if (this.cwd !== prevCwd) {
                     this.selected.clear()
@@ -1126,6 +1141,7 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         }
         this.multiSelect = !this.multiSelect
         this.selected.clear()
+        this.activeName = null
         this.sync()
     }
 
@@ -1135,6 +1151,28 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         this.downloadMany(names).catch(() => { /* handled */ })
     }
 
+    private fileClickMode (): 'single' | 'double' | 'none' {
+        const v = this.cfg().fileClickMode
+        return v === 'double' || v === 'none' ? v : 'single'
+    }
+
+    rowTitle (e: Entry): string {
+        if (e.type === 'd') { return '点击进入目录，右键更多操作' }
+        if (this.multiSelect) { return '点击选择/取消选择，右键更多操作' }
+        const mode = this.fileClickMode()
+        if (mode === 'double') { return '单击选中，双击下载；右键更多操作' }
+        if (mode === 'none') { return '左键不下载；右键选择\u300c下载\u300d或更多操作' }
+        return '点击下载到本地 ' + (this.cfg().downloadDir || '~/Downloads') + '，右键更多操作'
+    }
+
+    clickHint (): string {
+        const dir = this.cfg().downloadDir || '~/Downloads'
+        const mode = this.fileClickMode()
+        if (mode === 'double') { return `双击文件下载到 ${dir}（单击只选中）` }
+        if (mode === 'none') { return `左键不下载文件，右键选择\u300c下载\u300d到 ${dir}` }
+        return `点击文件下载到 ${dir}`
+    }
+
     onEntryClick (e: Entry): void {
         if (this.busy) { return }
         if (e.type === 'd') {
@@ -1142,8 +1180,28 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         } else if (this.multiSelect) {
             this.toggleSelected(e)
         } else {
-            this.download(e.name).catch(() => { /* handled */ })
+            const mode = this.fileClickMode()
+            if (mode === 'single') {
+                this.activeName = null
+                this.download(e.name).catch(() => { /* handled */ })
+                return
+            }
+            // Avoid downloading by accident on a trackpad: remember the highlighted row and
+            // let a second click (double-click mode) or the context menu start the download.
+            this.activeName = e.name
+            this.opError = ''
+            this.lastMessage = mode === 'double'
+                ? `已选中 ${e.name}，双击下载（或右键选择\u300c下载\u300d）`
+                : `已选中 ${e.name}，右键选择\u300c下载\u300d（或更多操作）`
+            this.sync()
         }
+    }
+
+    onEntryDoubleClick (e: Entry): void {
+        if (this.busy || e.type === 'd' || this.multiSelect) { return }
+        if (this.fileClickMode() !== 'double') { return }
+        this.activeName = e.name
+        this.download(e.name).catch(() => { /* handled */ })
     }
 
     private dialogOpen (): boolean {

@@ -69,6 +69,23 @@ import { SettingsTabProvider } from 'tabby-settings'
 
             <div class="st-row">
                 <div class="st-label">
+                    <div class="st-name">点击文件时</div>
+                    <div class="st-help">
+                        用触控板时左键 / 右键容易点混，可以改成「双击下载」或「仅右键菜单下载」，避免单击误触直接下载。
+                    </div>
+                </div>
+                <div class="st-ctrl">
+                    <select class="st-input st-select" (change)="onFileClickModeChange($event)">
+                        <option value="single" [selected]="fileClickMode === 'single'">单击左键立即下载（默认）</option>
+                        <option value="double" [selected]="fileClickMode === 'double'">双击下载（单击只选中）</option>
+                        <option value="none" [selected]="fileClickMode === 'none'">仅右键菜单下载</option>
+                    </select>
+                    <div class="st-hint">多选模式、进入目录和右键菜单不受影响</div>
+                </div>
+            </div>
+
+            <div class="st-row">
+                <div class="st-label">
                     <div class="st-name">面板宽度</div>
                     <div class="st-help">右侧停靠面板的宽度，范围 240 – 560 像素。</div>
                 </div>
@@ -201,6 +218,11 @@ import { SettingsTabProvider } from 'tabby-settings'
             box-shadow: 0 0 0 2px rgba(47, 111, 235, .25);
         }
         .st-input::placeholder { opacity: .35; }
+        .st-select { cursor: pointer; }
+        .st-select option {
+            color: var(--theme-fg, #ddd);
+            background: var(--theme-bg, #1d1f21);
+        }
         .st-textarea {
             min-height: 92px;
             resize: vertical;
@@ -315,6 +337,11 @@ export class TransferSettingsComponent {
         return this.cfg().defaultResource || ''
     }
 
+    get fileClickMode (): string {
+        const v = this.cfg().fileClickMode
+        return v === 'double' || v === 'none' ? v : 'single'
+    }
+
     private save (): void {
         Promise.resolve(this.config.save()).catch(() => { /* logged by Tabby */ })
     }
@@ -340,6 +367,12 @@ export class TransferSettingsComponent {
     onWidthChange (ev: Event): void {
         const n = Number((ev.target as HTMLInputElement).value) || 340
         this.cfg().width = Math.max(240, Math.min(560, Math.round(n)))
+        this.save()
+    }
+
+    onFileClickModeChange (ev: Event): void {
+        const v = (ev.target as HTMLSelectElement).value
+        this.cfg().fileClickMode = v === 'double' || v === 'none' ? v : 'single'
         this.save()
     }
 

@@ -1,6 +1,14 @@
 import { ConfigProvider } from 'tabby-core'
 
 /**
+ * What a left click on a file in the panel does.
+ *   'single'  single click downloads immediately (default, historical behaviour)
+ *   'double'  single click only selects the file; double click downloads
+ *   'none'    left click never downloads; use the row context menu or multi-select
+ */
+export type FileClickMode = 'single' | 'double' | 'none'
+
+/**
  * Configuration for the SSH transfer panel.
  *
  * Stored under the top-level `sshTransfer` key of Tabby's config.yaml and
@@ -26,6 +34,8 @@ export interface SshTransferConfig {
     defaultResource: string
     /** Local folder for downloads; '~' is expanded. */
     downloadDir: string
+    /** How a left click on a file behaves: single click download, double click download, or no left-click download. */
+    fileClickMode: FileClickMode
 }
 
 export class SshTransferConfigProvider extends ConfigProvider {
@@ -36,6 +46,7 @@ export class SshTransferConfigProvider extends ConfigProvider {
             pinned: true,
             defaultResource: '2',
             downloadDir: '~/Downloads',
+            fileClickMode: 'single' as FileClickMode,
             hosts: [] as string[],
         } as SshTransferConfig,
     }
