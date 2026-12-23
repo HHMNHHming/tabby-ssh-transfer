@@ -940,6 +940,8 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         this.wantResource = requested
         if (/^\d+$/.test(requested)) { this.resource = requested }
 
+        const kaRaw = Number(this.cfg().channelKeepaliveInterval)
+        const channelKeepaliveInterval = Number.isFinite(kaRaw) && kaRaw >= 0 ? Math.min(3600, kaRaw) : 60
         const eng = new EngineClient({
             host,
             port,
@@ -950,6 +952,7 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
             passphrase: passphrase || undefined,
             agent: agent || undefined,
             resource: requested,
+            channelKeepaliveInterval,
         })
         eng.onEvent = (ev) => { if (this.engine === eng) { this.onEngineEvent(ev) } }
         eng.onFatal = (msg) => this.zone.run(() => {

@@ -74,6 +74,13 @@ export interface SshTransferConfig {
     quickCommands: QuickCommand[]
     /** Where quick commands run: inside the panel (result dialog) or in the current SSH terminal. */
     quickCommandTarget: QuickCommandTarget
+    /**
+     * Channel-level keepalive interval in seconds for the transfer panel's SSH
+     * connection. When the shell channel is idle, the engine sends an empty line
+     * every N seconds so a server-side OpenSSH `ChannelTimeout session=...` timer
+     * stays reset. 0 disables the heartbeat; default 60 seconds.
+     */
+    channelKeepaliveInterval: number
 }
 
 export class SshTransferConfigProvider extends ConfigProvider {
@@ -88,6 +95,7 @@ export class SshTransferConfigProvider extends ConfigProvider {
             remoteStartPath: '~',
             quickCommands: DEFAULT_QUICK_COMMANDS.map(c => ({ ...c })) as QuickCommand[],
             quickCommandTarget: 'panel' as QuickCommandTarget,
+            channelKeepaliveInterval: 60,
             hosts: [] as string[],
         } as SshTransferConfig,
     }

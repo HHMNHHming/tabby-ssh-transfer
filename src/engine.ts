@@ -42,6 +42,13 @@ export interface EngineOptions {
     /** SSH agent socket path ($SSH_AUTH_SOCK). */
     agent?: string
     resource?: string | null
+    /**
+     * Channel-level keepalive interval in seconds. When the shell channel has been
+     * idle for this long and no command is running, the engine sends a single CR
+     * (a real SSH_MSG_CHANNEL_DATA byte) to reset the server's OpenSSH
+     * `ChannelTimeout session=...` timer. 0 disables it; default 60.
+     */
+    channelKeepaliveInterval?: number
 }
 
 export interface EngineEvent {
@@ -137,6 +144,9 @@ export class SshTransferEngine {
     private home = '/'
     private entering: { resolve: (v: string) => void; reject: (e: Error) => void; timer: any } | null = null
     private bootTimer: any = null
+    private keepaliveTimer: any = null
+    private lastActivity = 0
+    private readonly keepaliveMs: number
     private closed = false
     private streamClosed = false
     private started = false
@@ -148,6 +158,11 @@ export class SshTransferEngine {
         this.opts = opts
         this.emit = emit
         this.log = log || (() => { /* noop */ })
+        const raw = opts.channelKeepaliveInterval === undefined || opts.channelKeepaliveInterval === null
+            ? 60
+            : Number(opts.channelKeepaliveInterval)
+        const seconds = Number.isFinite(raw) && raw > 0 ? Math.max(1, Math.min(3600, raw)) : 0
+        this.keepaliveMs = seconds * 1000
     }
 
     // ------------------------------------------------------------------ public API
@@ -770,6 +785,53 @@ export class SshTransferEngine {
 
     private clearTimers (): void {
         if (this.bootTimer) { clearTimeout(this.bootTimer); this.bootTimer = null }
+        if (this.keepaliveTimer) { clearTimeout(this.keepaliveTimer); this.keepaliveTimer = null }
+    }
+
+    /** Record real channel traffic and re-arm the idle-heartbeat timer. */
+    private touchActivity (): void {
+        this.lastActivity = Date.now()
+        this.armKeepalive()
+    }
+
+    private armKeepalive (): void {
+        if (this.keepaliveTimer) { clearTimeout(this.keepaliveTimer); this.keepaliveTimer = null }
+        if (this.keepaliveMs <= 0 || this.closed || this.phase !== 'ready') { return }
+        const elapsed = Date.now() - this.lastActivity
+        const delay = Math.max(250, this.keepaliveMs - Math.max(0, elapsed))
+        this.keepaliveTimer = setTimeout(() => {
+            this.keepaliveTimer = null
+            this.maybeSendKeepalive()
+        }, delay)
+    }
+
+    /**
+     * Send a bare CR when the channel is idle. The interactive shell is not being
+     * typed into by a user, so a CR at the prompt is harmless: it is echoed as a
+     * newline and produces a fresh prompt, while counting as channel I/O on the
+     * server and resetting OpenSSH's ChannelTimeout.
+     */
+    private maybeSendKeepalive (): void {
+        if (this.closed || this.streamClosed || this.phase !== 'ready') { return }
+        if (this.pending || this.entering) {
+            // A command is using the channel (or the shell is busy). Keep checking
+            // so the heartbeat resumes once the command finishes.
+            const retry = Math.min(5000, Math.max(1000, Math.floor(this.keepaliveMs / 2)))
+            this.keepaliveTimer = setTimeout(() => {
+                this.keepaliveTimer = null
+                this.maybeSendKeepalive()
+            }, retry)
+            return
+        }
+        if (Date.now() - this.lastActivity >= this.keepaliveMs) {
+            try {
+                this.writeRaw('\r')
+                this.log('channel keepalive: sent idle newline')
+            } catch (e) {
+                this.log('channel keepalive failed: ' + ((e && (e as Error).message) || e))
+            }
+        }
+        this.armKeepalive()
     }
 
     private failPending (err: Error): void {
@@ -811,6 +873,7 @@ export class SshTransferEngine {
 
     private handleData (chunk: Buffer | string): void {
         if (this.closed) { return }
+        this.touchActivity()
         const text = this.decoder.write(chunk as any)
         if (this.pending) {
             try { this.pending.consume(text) } catch (e) { this.log('pending consume error ' + ((e && (e as Error).stack) || e)) }
@@ -929,6 +992,8 @@ export class SshTransferEngine {
             this.home = lastPathLine(out)
             this.emit({ ev: 'selected', cwd: this.home, resources: this.resources, resource: this.selectedIndex })
             e?.resolve(this.home)
+            this.lastActivity = Date.now()
+            this.armKeepalive()
         } catch (err) {
             this.phase = 'wait-select'
             e?.reject(err as Error)
@@ -953,6 +1018,8 @@ export class SshTransferEngine {
             const out = await this.execText('pwd', 30000)
             this.home = lastPathLine(out)
             this.emit({ ev: 'selected', cwd: this.home, resources: [], resource: null, direct: true })
+            this.lastActivity = Date.now()
+            this.armKeepalive()
         } catch (err) {
             if (!this.closed) { this.emit({ ev: 'error', message: (err && (err as Error).message) || String(err) }) }
         }
@@ -960,7 +1027,10 @@ export class SshTransferEngine {
 
     private writeRaw (data: string): void {
         if (!this.stream || this.streamClosed) { throw new Error('远端会话已关闭') }
-        try { this.stream.write(data) } catch (e) { throw new Error('写入远端失败: ' + ((e && (e as Error).message) || e)) }
+        try {
+            this.stream.write(data)
+            this.touchActivity()
+        } catch (e) { throw new Error('写入远端失败: ' + ((e && (e as Error).message) || e)) }
     }
 
     private writeP (data: string): Promise<void> {
@@ -976,6 +1046,7 @@ export class SshTransferEngine {
                     this.stream.removeListener('close', onClose)
                     if (err) { reject(err) } else { resolve() }
                 })
+                this.touchActivity()
             } catch (e) {
                 if (!settled) { settled = true; this.stream.removeListener('close', onClose); reject(e) }
             }

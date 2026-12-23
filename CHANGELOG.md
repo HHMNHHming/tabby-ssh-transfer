@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.10.0 — 2026-12-23
+
+### 新增
+
+- 通道保活：针对服务器设置 OpenSSH `ChannelTimeout`（例如 `session=10m`）导致空闲通道被断开的问题，新增配置 `sshTransfer.channelKeepaliveInterval`（默认 60 秒，0 关闭，范围 0–3600）与设置页「通道保活间隔」。面板传输通道就绪且没有等待中的请求时，若空闲达到该间隔就发送一个空回车作为真实通道数据，重置服务器的通道空闲计时；上传/下载/列目录等 I/O 本身会刷新计时，不额外发送心跳。修改后下次连接/重连生效。**仅保活快传面板自己的传输连接**，Tabby 终端是另一条独立 SSH 连接，不会被该机制保活；`~/.ssh/config` 中的 `ChannelTimeout` 不作用于本插件，只有服务端 `sshd_config` 的配置才影响连接。保留原有 ssh2 连接级 keepalive。
+- 新增 `test/keepalive.test.js`（`npm run test:keepalive`）：用本地 mock SSH 服务器模拟 ChannelTimeout，验证 `0` 关闭、`1` 秒心跳存活并恢复执行、默认 `60` 秒在短超时下断开；并已用本地 OpenSSH 9.7p1 `ChannelTimeout session*=3s` 做真实对照（`session=3s` 在该版本对交互 shell 不生效，因会话通道内部类型为 `session:shell`）。CI 增加通道保活测试步骤。
+
 ## 0.9.0 — 2026-12-19
 
 ### 新增

@@ -87,6 +87,27 @@ import { DEFAULT_QUICK_COMMANDS, QuickCommand } from './config'
 
             <div class="st-row">
                 <div class="st-label">
+                    <div class="st-name">通道保活间隔</div>
+                    <div class="st-help">
+                        快传面板的 SSH 通道空闲时，每隔多少秒发送一个空回车，重置服务器的
+                        <code>ChannelTimeout</code>（例如 OpenSSH 的 <code>ChannelTimeout session=10m</code>）。
+                        默认 <code>60</code> 秒；填 <code>0</code> 关闭。
+                    </div>
+                </div>
+                <div class="st-ctrl">
+                    <div class="st-ctrl-width">
+                        <input class="st-input" type="number" min="0" max="3600"
+                               [value]="channelKeepaliveInterval" (change)="onChannelKeepaliveIntervalChange($event)">
+                        <span class="st-unit">秒</span>
+                    </div>
+                    <div class="st-hint">
+                        应小于服务器的 ChannelTimeout；修改后下次连接 / 重连生效
+                    </div>
+                </div>
+            </div>
+
+            <div class="st-row">
+                <div class="st-label">
                     <div class="st-name">点击文件时</div>
                     <div class="st-help">
                         用触控板时左键 / 右键容易点混，可以改成「双击下载」或「仅右键菜单下载」，避免单击误触直接下载。
@@ -406,6 +427,11 @@ export class TransferSettingsComponent {
         return typeof v === 'string' ? v : '~'
     }
 
+    get channelKeepaliveInterval (): number {
+        const v = Number(this.cfg().channelKeepaliveInterval)
+        return Number.isFinite(v) && v >= 0 ? v : 60
+    }
+
     get quickCommandTarget (): string {
         return this.cfg().quickCommandTarget === 'terminal' ? 'terminal' : 'panel'
     }
@@ -455,6 +481,14 @@ export class TransferSettingsComponent {
 
     onRemoteStartPathChange (ev: Event): void {
         this.cfg().remoteStartPath = (ev.target as HTMLInputElement).value.trim()
+        this.save()
+    }
+
+    onChannelKeepaliveIntervalChange (ev: Event): void {
+        const raw = (ev.target as HTMLInputElement).value.trim()
+        let n = Number(raw)
+        if (!raw || !Number.isFinite(n)) { n = 60 }
+        this.cfg().channelKeepaliveInterval = Math.max(0, Math.min(3600, Math.round(n)))
         this.save()
     }
 

@@ -29,5 +29,8 @@ jobs:
       - name: Direct-mode tests (mock SSH server)
         run: npm run test:direct
 
+      - name: Channel keepalive tests (mock SSH server)
+        run: npm run test:keepalive
+
       - name: Check npm package contents
         run: npm pack --dry-run
