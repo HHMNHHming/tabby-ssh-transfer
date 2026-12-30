@@ -111,6 +111,10 @@ export class EngineClient {
                 return eng.chownPath(payload.path, payload.owner, payload.group, !!payload.recursive)
             case 'exec':
                 return eng.execCommand(String(payload.cmd || ''), Number(payload.timeoutMs) || 60000)
+            case 'enterTarget':
+                return eng.enterTarget(String(payload.command || ''))
+            case 'exitTarget':
+                return eng.exitTarget().then(() => ({ ok: true }))
             case 'home':
                 return Promise.resolve({ home: eng.getHome() })
             case 'ping':

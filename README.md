@@ -1,8 +1,8 @@
 # Tabby SSH 快传（tabby-ssh-transfer）
 
-在 Tabby 的 SSH 标签页右侧加一个「SSH 快传」面板：**把文件或文件夹拖到面板上即可上传，点击文件即可下载，也可以多选文件批量下载；右键文件/文件夹或空白处可以使用重命名、复制/移动、删除、新建、权限、下载、复制路径等操作**，不用依赖 SFTP。适用于 SSHD 只开放交互式 shell 的堡垒机，也适用于普通 SSH 主机。
+在 Tabby 的 SSH 标签页右侧加一个「SSH 快传」面板：**把文件或文件夹拖到面板上即可上传，点击文件即可下载，也可以多选文件批量下载；右键文件/文件夹或空白处可以使用重命名、复制/移动、删除、新建、权限、下载、复制路径等操作**，不用依赖 SFTP。对于容器 / Pod 场景，可以在面板里输入一条命令（支持 alias，例如 `k2 exec -it pod -- bash`）进入目标 shell，然后直接对容器内文件上传、下载。适用于 SSHD 只开放交互式 shell 的堡垒机，也适用于普通 SSH 主机。
 
-- 版本：0.10.0
+- 版本：0.11.0
 - 平台：macOS（暂不支持 Windows / Linux）
 - 已验证：Tabby 1.0.238（macOS arm64）；交互式 shell 堡垒机模式；普通 SSH shell 直连模式
 - 不再需要系统里安装 Node.js：传输引擎已打包进插件
@@ -37,6 +37,7 @@
   - **面板内执行**（默认）：在**当前面板目录**通过传输引擎执行并弹出结果（命令、位置、退出码、耗时、输出），支持复制输出、取消（Ctrl-C）、超时（默认 60 秒，可在 `config.yaml` 为单条命令设置 `timeoutMs`）；输出上限 256 KB，超出会截断并提示；不支持交互式/TUI 命令，输出在命令结束后一次性显示（非流式）。
   - **当前终端执行**：把命令直接输入到当前 SSH 终端，由终端里的 shell 在终端当前目录执行，输出留在终端里，不弹出结果窗口；`confirm: true` 仍会先确认，`timeoutMs` 不生效（由终端控制）；焦点会自动交回终端。
   内置 5 条命令：查看磁盘（`df -h`）、查看内存（`free -h`）、查看进程（`ps aux --sort=-%cpu | head -20`）、目录大小（`du -sh * 2>/dev/null | sort -h`）、查看端口（`ss -lntp 2>/dev/null || netstat -lntp 2>/dev/null`）；可在设置页「快捷命令」按 `名称 | 命令` 每行一条增删改。对应配置项为 `sshTransfer.quickCommandTarget`（`panel` / `terminal`，默认 `panel`）。
+- **进入容器 / Pod（命令进入目标）**：标题栏「多选」旁新增「进入」按钮。连接建立后，点击它输入一条在**登录机**上执行的命令（支持 `alias`，例如 `k2 exec -it pod_name -- bash`；命令只保存在当前面板内存中，不写入配置、不绑定主机），回车后引擎把命令作为普通交互式命令发送到登录机 shell，并自动探测是否已进入目标环境（比较进入前后的 PID 与主机名）。成功后面板标题显示「容器」，所有浏览、上传、下载、右键菜单与快捷命令都在目标 shell 内执行；点「返回」回到登录机并刷新登录机目录。**进入失败**（命令立即退出、没有切换环境、超时、语法错误等）时，对话框保留并显示原因，可以修改后重试；**进入后目标意外退出**（容器/Pod 被杀、目标命令自己执行了 `exit` 等，且不是点「返回」）时，面板停在错误状态并显示退出码，不会自动回到登录机继续传文件，需要重新连接后再进入。进入命令由快传面板自己的传输连接执行，不是 Tabby 终端，终端里不会显示执行过程；别名/函数需在登录 shell 的交互式配置（如 `~/.bashrc`）中可用。目标环境需要具备与登录机相同的 shell 工具（`sh`、`base64`、`sha256sum`、`find`、`stat`、`gzip`、`tar`、`stty` 等），精简镜像缺少工具时相关传输会失败。
 - **通道保活**：针对服务器设置 OpenSSH `ChannelTimeout`（例如 `session=10m`）导致空闲通道被断开的情况，面板的传输通道空闲时每隔 `sshTransfer.channelKeepaliveInterval` 秒发送一个空回车（真实通道数据，不执行命令、不写历史记录、界面无感），从而重置服务器的通道空闲计时；默认 60 秒，设为 0 关闭，范围 0–3600。修改后下次连接 / 重连生效，可在设置页「通道保活间隔」或 `config.yaml` 修改。**仅保活快传面板自己的传输连接**；Tabby 终端是另一条独立的 SSH 连接，不会被这个机制保活（终端被 `ChannelTimeout` 断开时需要服务端放宽或豁免，或重新连接）。该间隔应明显小于服务器的 `ChannelTimeout`。在 `~/.ssh/config` 里的 `ChannelTimeout` 不会作用于本插件（插件不读取 OpenSSH 客户端配置）；只有服务端（sshd_config）的 `ChannelTimeout` 才会影响连接。
 - **配置方式**：`config.yaml` 的 `sshTransfer` 段，或 Tabby 设置页「SSH 快传」（两者读写同一份配置）。
 - **钉住 / 收起**：标题栏最右的图钉按钮可取消钉住，把右侧面板收成一条窄把手（图钉 + 竖排「快传」）；点把手重新展开。收起时传输连接保持在后台，不会重连；状态保存在 `sshTransfer.pinned`（默认 `true`）。
@@ -56,11 +57,11 @@
 
 ### 方式二：离线包安装（无需联网）
 
-使用者拿到 `tabby-ssh-transfer-0.10.0.zip`：
+使用者拿到 `tabby-ssh-transfer-0.11.0.zip`：
 
 ```bash
-unzip tabby-ssh-transfer-0.10.0.zip
-cd tabby-ssh-transfer-0.10.0
+unzip tabby-ssh-transfer-0.11.0.zip
+cd tabby-ssh-transfer-0.11.0
 ./install.sh
 ```
 
@@ -86,9 +87,10 @@ cd tabby-ssh-transfer-0.10.0
 2. 右侧出现「SSH 快传」面板，标题旁显示 `资源 2` 或 `直连 host:port`；
 3. 等状态变为已连接后会列出当前目录（默认进入 `~` 主目录，可在设置里改默认远程路径；留空则保持登录后的默认目录）；
 4. 点击文件下载（默认单击；可在设置 → SSH 快传 → 点击文件时改为双击或仅右键菜单）/ 点「多选」勾选多个文件后点「下载所选」/ 拖文件或文件夹到面板上传（或点上传按钮）；右键文件或文件夹可下载/下载文件夹、新建文件/文件夹、重命名、复制/移动（可点「浏览…」选目录）、复制路径、改权限、删除；在列表空白处右键可新建文件/文件夹；上传遇到同名文件会弹出冲突处理；底部进度条显示进度并带「取消」按钮，出错时会显示原因和「重试连接」。
-5. 点标题栏的闪电按钮打开快捷命令列表，选择一条命令即可执行：默认在面板内当前目录执行并弹出结果窗口；如果希望命令直接在当前 SSH 终端里运行，可在 设置 → SSH 快传 → 快捷命令 → 「执行方式」选择「当前终端执行」。可在同一处修改命令列表。
-6. 如果服务器配置了 OpenSSH `ChannelTimeout` 且面板连接在空闲时会被断开，可在 设置 → SSH 快传 → 「通道保活间隔」调整心跳秒数（默认 60，设为 0 关闭，需明显小于服务器的超时值）；修改后点一次「重连」或重开标签页生效。此机制只保活快传面板自己的传输连接，Tabby 终端是独立连接，不会被它保活。
-7. 点标题栏最右的图钉按钮可把面板收起为右侧窄条，再点窄条重新展开（不会重新连接）。
+5. 要把文件传进容器 / Pod：点标题栏「多选」旁的「进入」，输入在登录机执行的命令（支持 alias，如 `k2 exec -it pod_name -- bash`）并回车。进入成功后面板标题显示「容器」，之后的浏览、上传、下载、右键与快捷命令都在容器内生效；点「返回」回到登录机。进入失败时对话框会保留并显示原因，可以修改命令后重试；目标意外退出（例如容器/Pod 被杀）时面板会停在错误提示，不会自动回落登录机，需要重新连接后再进入。
+6. 点标题栏的闪电按钮打开快捷命令列表，选择一条命令即可执行：默认在面板内当前目录执行并弹出结果窗口；如果希望命令直接在当前 SSH 终端里运行，可在 设置 → SSH 快传 → 快捷命令 → 「执行方式」选择「当前终端执行」。可在同一处修改命令列表。
+7. 如果服务器配置了 OpenSSH `ChannelTimeout` 且面板连接在空闲时会被断开，可在 设置 → SSH 快传 → 「通道保活间隔」调整心跳秒数（默认 60，设为 0 关闭，需明显小于服务器的超时值）；修改后点一次「重连」或重开标签页生效。此机制只保活快传面板自己的传输连接，Tabby 终端是独立连接，不会被它保活。
+8. 点标题栏最右的图钉按钮可把面板收起为右侧窄条，再点窄条重新展开（不会重新连接）。
 
 注意：
 
@@ -137,6 +139,8 @@ sshTransfer:
 
 也可在 Tabby 的 **设置 → SSH 快传** 里修改上述项（改完立即保存到 config.yaml）。设置页的修改会立即生效：关闭开关或主机不再匹配时面板会卸载，重新打开/匹配时自动挂载并重连；修改宽度会实时调整面板宽度。
 
+进入容器 / Pod 的命令在面板标题栏的「进入」对话框中临时输入，只保存在当前面板内存中，不写入 `config.yaml`，也不绑定主机。
+
 挂载规则：
 
 - 只有 SSH 标签页、且 `enabled` 为真、且 `host:port` 命中 `hosts` 时才挂载；未列入 `hosts` 的 SSH 标签页不会显示面板，也不会启动连接；
@@ -176,6 +180,7 @@ sshTransfer:
 - 认证：密码、私钥（读取首个可用私钥文件，私钥口令经 Tabby 钥匙串按内容哈希读取）或 SSH Agent 通过 ssh2 连接参数完成；`keyboard-interactive` 用密码/口令兜底；
 - 默认远程路径：连接进入目标机 shell 后，先用 `home` 取远端主目录并解析配置，再用 `stat` 校验目标目录存在且是目录，通过后 `cd` 进入；失败则回退到登录默认目录并提示；
 - 快捷命令：面板内执行时通过引擎的 `exec` 在远端 shell 里执行 `( cd -- <当前面板目录> && eval <命令>; echo "<随机标记>$?" ) 2>&1 | head -c 262144`，从输出中提取退出码并去掉标记；超过 256 KB 时截断并提示；取消时向远端发送 Ctrl-C，超时后同样取消并显示「命令执行超时」；当前终端执行时通过终端的 `sendInput` 把 `命令 + 回车` 直接送入当前 SSH 会话，然后焦点交回终端，不经过引擎的 `exec`；
+- 进入目标：建立连接并进入登录机 shell 后，`enterTarget` 把用户输入的命令包成 `M=<标记>; echo ${M}_RUN; <命令>; echo ${M}_EXIT:$?` 写入**同一个交互式登录 shell**（因此 `alias`、shell 函数、脚本都可以用）；检测到命令的 `_EXIT:<状态码>` 标记或新的目标提示符后，在目标 shell 里执行 `pwd; echo <标记>_T:$$:<hostname>` 探测 PID 与主机名，并与进入前在登录机上用同样方法探测到的身份比较，只有明显不同才认为已进入目标；随后把引擎标记为 `targeted`，之后所有 list / upload / download / 右键命令 / 快捷命令都在这个目标 shell 里执行。失败（命令立即退出、未切换环境、超时、语法错误）会回滚到登录机状态并把原因作为普通错误返回，面板保留输入框供修改。点「返回」时引擎在目标 shell 写入 `exit` 并等待 `_EXIT` 标记，再执行 `pwd` 刷新登录机目录，派发 `expected: true` 的 `target` 事件；如果目标命令自己退出/被杀导致在非用户返回状态下看到 `_EXIT`，引擎派发 `expected: false` 的 `target` 事件，面板停止传输引擎并停在错误提示，不会自动回落登录机继续传文件；
 - 通道保活：引擎记录 `lastActivity`（收到数据、发送数据、进入就绪状态后更新），仅在面板通道已就绪且没有等待中的请求时，空闲达到 `channelKeepaliveInterval` 秒就向远端 shell 发送一个 `\r` 空回车；这是真正的通道数据，会重置 sshd 的 `ChannelTimeout` 计时（OpenSSH 只按通道 I/O 刷新；连接级 `keepalive@openssh.com` 全局请求不算通道 I/O）。上传/下载/列目录等有数据读写的操作本身就会刷新计时，不会额外发送心跳；长时间没有输出的静默命令执行期间仍可能触发服务器超时。引擎原有的 ssh2 连接级 keepalive（15 秒）继续保留；
 - 传输数据走 SSH 的 shell channel，不是 stdio；文件大小不受限制，受会话时长/磁盘空间/网络速度限制（实测约 2–3 MB/s，10MB 上传约 4s、下载约 6s）；
 - 不支持断点续传、并行传输与「暂停/续传」；取消会向远端命令发送 Ctrl-C，已经完成的部分不会回滚（复制/移动/删除可能部分生效）；不支持本地标签页面板、不支持「打开 / 用默认应用打开」；下载文件夹依赖本地 `tar`（macOS 自带），远端缺少 `tar` 或打包失败时退回逐个文件下载；右键菜单 / 空白处新建等操作需要远端具备 `mv`/`cp`/`rm`/`mkdir`/`chmod`/`chown`/`tar` 等命令（常见 Linux 发行版均有）；`chown` 需要远端为 root；复制冲突时「覆盖」会先删除目标同名文件/文件夹再复制/移动；文件夹上传跳过符号链接与特殊文件，不保留文件权限/时间戳；只使用第一个可用的私钥文件（`options.privateKeys` 顺序），不支持 PuTTY `.ppk` 格式；私钥口令只从 Tabby 钥匙串读取，若未保存则无法解密带口令的私钥；
@@ -199,6 +204,10 @@ sshTransfer:
 - **服务器配了 `ChannelTimeout`（如 `session=10m`），面板通道空闲后被断开**：确认 `sshTransfer.channelKeepaliveInterval` 小于服务器的 `ChannelTimeout`（默认 60 秒，设为 0 则关闭）；修改后点一次「重连」或重开标签页生效。可以用 `sshd -T | grep -i channeltimeout` 确认服务端实际生效的配置；`~/.ssh/config` 里的 `ChannelTimeout` 不会作用于本插件（插件不读取 OpenSSH 客户端配置）。另外，OpenSSH 9.7 等版本中仅写 `session=5m` 可能匹配不到交互 shell（会话通道内部类型为 `session:shell`），实测需写 `session*=5m` 之类的通配模式才生效；不同服务端版本行为可能不同，以服务端实际生效为准。
 - **配了通道保活，但 Tabby 终端空闲后仍被断开**：该机制只保活快传面板自己的传输连接。Tabby 终端使用另一条独立的 SSH 连接，插件无法向它发送通道数据，需要服务端放宽/豁免该连接的 `ChannelTimeout`，或接受断开后重连。
 - **面板内执行长静默命令期间通道被断开**：上传/下载/列表等有 I/O 的操作会刷新通道计时，但长时间无输出的命令执行期间不会发送心跳；可缩短命令、分步执行，或把执行方式改为「当前终端执行」（终端通道的保活由终端自身决定）。
+- **「进入」失败 / 提示命令已退出或仍在登录机上**：确认输入的命令可以在引擎的登录 shell 里正常执行（例如先在面板的快捷命令里执行 `type k2` 或在终端里测试），命令执行完并回到登录提示符即会被判定为「没有进入目标」。进入命令由快传面板自己的交互式 SSH shell 执行，Tabby 终端里临时定义的 alias/函数、`cd` 后的目录不会带过去；`alias` 应在 `~/.bashrc` 等交互式配置里定义。语法错误时输入框会保留，修改后重试即可，不需要重连。
+- **进入容器后上传/下载/列表失败**：目标容器需要具备 `sh`、`base64`、`sha256sum`、`find`、`stat`、`gzip`、`tar`、`stty` 等命令（精简镜像可能缺少其中一些）；可用 `k2 exec -it pod -- bash` 进入容器后执行 `command -v sh base64 sha256sum find stat gzip tar stty` 确认，缺工具时相关操作会报错，补齐镜像或改用含这些工具的目标环境。
+- **进入容器后目标意外退出**：面板会显示「目标会话已退出（退出码 X），快传已停止」，这是为了避免容器退出后静默地把文件传到登录机上；此时点「重新连接」回到登录机，再点「进入」重新进入即可。点「返回」或目标 shell 正常执行 `exit` 属于预期退出，会正常回到登录机。
+- **容器里的命令提示符不是 `#` / `$` 结尾**：进入检测依赖标准交互式 shell 提示符（最后一行以 `#` 或 `$` 结尾）；如果目标环境使用特殊提示符，可能需要调整镜像的 shell 提示符后才能进入。
 - **和 tabby-sftp-panel 冲突/断线**：见上文「使用」里的提醒。
 - **回退**：见上节。
 
@@ -236,22 +245,23 @@ cd tabby-ssh-transfer
 npm install --cache "$PWD/.npmcache" --no-audit --no-fund
 npm run typecheck
 npm run build          # dist/index.js
-npm run package        # 生成 dist-offline/tabby-ssh-transfer-0.10.0.zip（含安装/回退脚本）
+npm run package        # 生成 dist-offline/tabby-ssh-transfer-0.11.0.zip（含安装/回退脚本）
 ```
 
-CI：`.github/workflows/ci.yml` 在 push 到 `main` 或 Pull Request 时自动执行 typecheck、build、直连模式测试、通道保活测试与 npm 包内容检查。
+CI：`.github/workflows/ci.yml` 在 push 到 `main` 或 Pull Request 时自动执行 typecheck、build、直连模式测试（含进入目标/返回）、通道保活测试与 npm 包内容检查。
 
 测试：
 
 ```bash
 # 直连模式（本地 mock SSH 服务器，不需要真实环境；会先把 src/engine.ts 编译到 test/build/）
-# 覆盖密码认证 + 私钥认证、list/upload/download/rename，以及 stat/create/copy/move/remove/chmod/chown/identity/exec 等右键引擎命令
+# 覆盖密码认证 + 私钥认证、list/upload/download/rename、enterTarget/exitTarget（含目标内上传/下载）、以及 stat/create/copy/move/remove/chmod/chown/identity/exec 等右键引擎命令
 npm run test:direct
 # 通道保活（本地 mock SSH 服务器模拟 ChannelTimeout；验证 0 关闭、1 秒心跳存活、默认 60 秒超时关闭）
 npm run test:keepalive
 # 真实堡垒机（先编译引擎，再设置密码运行；会创建目标机 /tmp 下的临时文件并在结束时清理，需自行确认）
 npm run test:prepare
 TABBY_TRANSFER_PASSWORD=... node test/engine.harness.js --host <主机> --user <用户名> --resource 2 --size 2097152
+# 可选：加 --target 'bash --noprofile --norc'（或 'k2 exec -it pod -- bash'）在进入目标后做上传/下载/退出回登录机校验
 # 右键菜单引擎命令（create/stat/chmod/chown/copy/move/remove 等；会在目标机 /tmp 下建临时目录并清理）
 TABBY_TRANSFER_PASSWORD=... node test/context.harness.js --host <主机> --user <用户名> --resource 2
 # 也可以用环境变量 TABBY_TRANSFER_HOST / TABBY_TRANSFER_USER 代替 --host / --user
@@ -279,6 +289,7 @@ npm publish --access public
 - 密码 / 私钥口令只保存在插件进程内存中，不写入磁盘、不打印到日志，也不通过子进程环境变量传递；
 - 传输仍通过该 SSH 服务器的会话进行，受其审计和策略约束；请只在你被允许的主机上使用；
 - 快捷命令由用户自行配置并在远端 shell 执行，效果等同于手动在远端输入该命令（「当前终端执行」模式会直接输入到终端）；请只保存可信的命令，危险命令建议加 `confirm: true`。
+- 「进入」命令由用户在面板中临时输入（不写入配置），会作为一条普通命令发送到登录机 shell 并可能被远端 shell 历史或堡垒机审计记录；请只在被允许的环境中使用。
 
 ## 更新日志
 

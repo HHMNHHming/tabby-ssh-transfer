@@ -16,6 +16,7 @@ function arg (name, def) {
     return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : def
 }
 const password = process.env.TABBY_TRANSFER_PASSWORD || ''
+const targetCmd = arg('target', '')
 const host = arg('host', process.env.TABBY_TRANSFER_HOST || '')
 const user = arg('user', process.env.TABBY_TRANSFER_USER || '')
 const keyPath = arg('key', '')
@@ -69,6 +70,27 @@ async function main () {
 
     let lst = await eng.list(sel.cwd)
     console.log(`LIST ok: ${lst.path} entries=${lst.entries.length} first=${lst.entries.slice(0, 3).map(e => e.name).join(',')}`)
+
+    if (targetCmd) {
+        console.log('ENTER TARGET', targetCmd)
+        const tcwd = await eng.enterTarget(targetCmd)
+        console.log('ENTERED TARGET', tcwd)
+        const tl = await eng.list(tcwd)
+        console.log(`TARGET LIST ok: ${tl.path} entries=${tl.entries.length}`)
+        const targetFile = 'qft-target-' + crypto.randomBytes(4).toString('hex') + '.bin'
+        const tup = await eng.upload(localFile, '/tmp', targetFile)
+        console.log('TARGET UPLOAD', JSON.stringify(tup))
+        if (tup.sha256 !== localSha || (tup.remoteSha && tup.remoteSha !== localSha)) { throw new Error('target upload sha mismatch') }
+        const tdl = await eng.download('/tmp/' + targetFile, testDir, 'qft-target-download.bin')
+        const tsha = crypto.createHash('sha256').update(fs.readFileSync(tdl.localPath)).digest('hex')
+        if (tsha !== localSha) { throw new Error('target download sha mismatch') }
+        await eng.execText(`rm -f -- ${JSON.stringify('/tmp/' + targetFile)}`)
+        await eng.exitTarget()
+        console.log('EXITED TARGET')
+        const back = await eng.execCommand('echo QFT_BACK_OK')
+        if (!String(back).includes('QFT_BACK_OK')) { throw new Error('not back on login shell: ' + back) }
+        console.log('LOGIN SHELL RESTORED')
+    }
 
     const upd = await eng.upload(localFile, '/tmp', remoteName)
     console.log('UPLOAD', JSON.stringify(upd))

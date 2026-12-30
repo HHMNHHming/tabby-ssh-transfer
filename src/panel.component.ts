@@ -70,14 +70,16 @@ function uniqueLocalDir (dir: string, name: string): string {
          (dragenter)="onDragEnter($event)" (dragover)="onDragOver($event)"
          (dragleave)="onDragLeave($event)" (drop)="onDrop($event)">
         <div class="st-head">
-            <div class="st-title" [title]="'SSH 快传' + (connected ? (direct ? ' · 直连 ' + hostLabel : (resource ? ' · 资源 ' + resource : '')) : '')">
+            <div class="st-title" [title]="'SSH 快传' + (connected ? (targeted ? ' · 容器' + (targetCommand ? '：' + targetCommand : '') : (direct ? ' · 直连 ' + hostLabel : (resource ? ' · 资源 ' + resource : ''))) : '')">
                 <i class="fas fa-exchange-alt"></i> SSH 快传
-                <span class="st-sub" *ngIf="connected && direct">直连 {{hostLabel}}</span>
-                <span class="st-sub" *ngIf="connected && !direct && resource">资源 {{resource}}</span>
+                <span class="st-sub" *ngIf="connected && targeted" [title]="targetCommand">容器</span>
+                <span class="st-sub" *ngIf="connected && !targeted && direct">直连 {{hostLabel}}</span>
+                <span class="st-sub" *ngIf="connected && !targeted && !direct && resource">资源 {{resource}}</span>
             </div>
             <div class="st-actions">
                 <button class="st-btn st-multi-btn" [class.st-multi-on]="multiSelect" title="多选文件下载" [disabled]="!connected || busy || switching" (click)="toggleMultiSelect()">多选</button>
-                <button class="st-btn" title="重新连接" [disabled]="busy || switching" (click)="reconnect()">
+                <button class="st-btn st-multi-btn" [class.st-target-on]="targeted" [title]="targeted ? '退出目标容器，返回登录机' : '通过命令进入容器/Pod（支持 alias，例如 k2 exec -it pod -- bash）'" [disabled]="!connected || busy || switching || targetBusy" (click)="onTargetButton()">{{targeted ? '返回' : '进入'}}</button>
+                <button class="st-btn" [title]="targeted ? '请先返回登录机，再重新连接' : '重新连接'" [disabled]="busy || switching || targeted" (click)="reconnect()">
                     <i class="fas fa-plug"></i>
                 </button>
                 <button class="st-btn" title="上传本地文件" [disabled]="!connected || busy" (click)="pickUpload()">
@@ -99,7 +101,7 @@ function uniqueLocalDir (dir: string, name: string): string {
         </div>
 
         <div class="st-bar" *ngIf="resourceOptions.length">
-            <select class="st-select" [disabled]="busy || switching" (change)="onResourceChange($event)">
+            <select class="st-select" [disabled]="busy || switching || targeted" (change)="onResourceChange($event)">
                 <option *ngIf="!resource" value="" [selected]="!resource">选择资源...</option>
                 <option *ngFor="let r of resourceOptions; trackBy: trackByResource" [value]="r.index" [selected]="r.index === resource">{{r.index}} · {{r.name}} ({{r.ip}})</option>
             </select>
@@ -179,7 +181,7 @@ function uniqueLocalDir (dir: string, name: string): string {
             <div class="st-status st-err" *ngIf="opError">{{opError}}</div>
             <div class="st-status" *ngIf="lastMessage">{{lastMessage}}</div>
             <div class="st-hint" *ngIf="connected">
-                {{clickHint()}} · 右键文件/文件夹有更多操作 · 拖拽本地文件或文件夹到此处上传到 {{cwd || '/'}} · 「多选」可批量下载
+                {{clickHint()}} · 右键文件/文件夹有更多操作 · 拖拽本地文件或文件夹到此处上传到 {{cwd || '/'}} · 「多选」可批量下载<span *ngIf="targeted"> · 当前在容器中（点「返回」回到登录机）</span>
             </div>
             <div class="st-hint" *ngIf="status === 'error'">
                 <button class="st-link" (click)="reconnect()">重试连接</button>
@@ -387,6 +389,25 @@ function uniqueLocalDir (dir: string, name: string): string {
             </div>
         </div>
     </div>
+    <!-- enter target container / pod -->
+    <div class="st-modal-backdrop" *ngIf="targetDialogOpen" (click)="cancelTargetDialog()">
+        <div class="st-dialog" (click)="$event.stopPropagation()">
+            <div class="st-dialog-title"><i class="fas fa-cube"></i> 进入目标容器</div>
+            <div class="st-dialog-file">在登录机 {{hostLabel}} 上执行命令进入容器/Pod（支持 alias，例如 k2 exec -it pod -- bash）。命令只保存在本面板内存中，不会写入配置。</div>
+            <div class="st-dialog-inputrow">
+                <input class="st-input st-dialog-input st-target-input" [value]="targetInput" [disabled]="targetBusy"
+                       (input)="onTargetInput($event)" (keydown.enter)="confirmTarget()"
+                       placeholder="例如：k2 exec -it pod_name -- bash" spellcheck="false" autocomplete="off">
+            </div>
+            <div class="st-status st-err" *ngIf="targetError">{{targetError}}</div>
+            <div class="st-dialog-warn"><i class="fas fa-exclamation-triangle"></i> 进入后文件浏览和上传/下载都在容器内进行；点「返回」或自行 exit 回到登录机。如果容器/Pod 意外退出，面板会停在错误状态，不会自动回到登录机，需要重新连接后再进入。</div>
+            <div class="st-dialog-actions">
+                <button class="st-btn" [disabled]="targetBusy" (click)="cancelTargetDialog()">取消</button>
+                <button class="st-btn st-primary" [disabled]="targetBusy || !targetInput.trim()" (click)="confirmTarget()">{{targetBusy ? '正在进入...' : '进入'}}</button>
+            </div>
+        </div>
+    </div>
+
     <!-- quick commands -->
     <div class="st-modal-backdrop" *ngIf="quickMenuOpen" (click)="closeQuickMenu()">
         <div class="st-dialog st-dialog-wide" (click)="$event.stopPropagation()">
@@ -473,6 +494,7 @@ function uniqueLocalDir (dir: string, name: string): string {
         .st-multi-btn { font-size: 11px; padding: 4px 6px; white-space: nowrap; }
         .st-multi-on { background: var(--theme-primary, #3b82f6); color: var(--theme-primary-fg, #fff); }
         .st-multi-on:hover:not(:disabled) { background: var(--theme-primary, #3b82f6); opacity: .9; }
+        .st-target-on { background: var(--theme-bg-more-2, #3a3d41); color: var(--theme-primary, #3b82f6); box-shadow: inset 0 0 0 1px var(--theme-primary, #3b82f6); }
         .st-text-btn {
             background: transparent; border: 1px solid transparent; color: inherit; border-radius: 4px;
             padding: 3px 6px; cursor: pointer; font-size: 11px; line-height: 1.2; white-space: nowrap;
@@ -661,6 +683,13 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
     selected = new Set<string>()
     /** File highlighted by a single left click in double-click / right-click-only modes. */
     activeName: string | null = null
+    /** Session entered by a user-supplied command (e.g. kubectl exec); memory-only, never persisted. */
+    targeted = false
+    targetCommand = ''
+    targetDialogOpen = false
+    targetInput = ''
+    targetError = ''
+    targetBusy = false
     progress: { phase: string, name: string, bytes: number, total: number, index?: number, count?: number } | null = null
 
     /** Right-click menu state: entry set for a row, null when the empty area (current folder) was clicked. */
@@ -849,6 +878,11 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         this.quickMenuOpen = false
         this.quickConfirm = null
         this.quickResult = null
+        this.targeted = false
+        this.targetCommand = ''
+        this.targetDialogOpen = false
+        this.targetError = ''
+        this.targetBusy = false
         this.busy = false
         this.cancelRequested = false
         this.cwd = ''
@@ -963,6 +997,10 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
             this.loading = false
             this.busy = false
             this.progress = null
+            this.targeted = false
+            this.targetCommand = ''
+            this.targetBusy = false
+            this.targetDialogOpen = false
             this.sync()
         })
         this.engine = eng
@@ -993,6 +1031,11 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
     reconnect (silent = false): void {
         if (this.busy) {
             this.opError = '传输进行中，请等待完成后再重连'
+            this.sync()
+            return
+        }
+        if (this.targeted) {
+            this.opError = '当前在容器中，请先点「返回」退出容器再重新连接'
             this.sync()
             return
         }
@@ -1041,6 +1084,70 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
                     void this.applyStartPath(fallback).catch(() => { /* handled inside */ })
                     break
                 }
+                case 'target': {
+                    this.targetBusy = false
+                    this.targetError = ''
+                    this.targetDialogOpen = false
+                    if (ev.targeted) {
+                        this.targeted = true
+                        this.targetCommand = ev.command || this.targetInput || ''
+                        const targetCwd = ev.cwd || '/'
+                        this.cwd = targetCwd
+                        this.pathInput = targetCwd
+                        this.entries = []
+                        this.selected.clear()
+                        this.activeName = null
+                        this.multiSelect = false
+                        this.contextMenu = null
+                        this.loading = true
+                        this.errorMessage = ''
+                        this.opError = ''
+                        this.lastMessage = `已进入容器：${this.targetCommand}`
+                        this.sync()
+                        void this.loadDir(targetCwd).catch(() => { /* handled inside */ })
+                    } else if (ev.expected) {
+                        // The user asked to leave the container: go back to the login host browser.
+                        const loginCwd = ev.cwd || '/'
+                        this.targeted = false
+                        this.targetCommand = ''
+                        this.cwd = loginCwd
+                        this.pathInput = loginCwd
+                        this.entries = []
+                        this.selected.clear()
+                        this.activeName = null
+                        this.multiSelect = false
+                        this.contextMenu = null
+                        this.loading = true
+                        this.errorMessage = ''
+                        this.opError = ''
+                        this.lastMessage = '已退出容器，回到登录机'
+                        this.sync()
+                        void this.loadDir(loginCwd).catch(() => { /* handled inside */ })
+                    } else {
+                        // The target exited on its own (pod deleted/restarted, exit typed inside it).
+                        // Stop here; never silently fall back to the login host.
+                        this.targeted = false
+                        this.targetCommand = ''
+                        this.connected = false
+                        this.status = 'error'
+                        this.errorMessage = '目标会话已退出' + (ev.exitCode !== undefined && ev.exitCode !== null && ev.exitCode !== '' ? `（退出码 ${ev.exitCode}）` : '') + '，快传已停止；请重新连接后再进入容器'
+                        this.loading = false
+                        this.busy = false
+                        this.progress = null
+                        this.entries = []
+                        this.selected.clear()
+                        this.activeName = null
+                        this.multiSelect = false
+                        this.contextMenu = null
+                        this.cwd = ''
+                        this.pathInput = ''
+                        this.opError = ''
+                        this.lastMessage = ''
+                        this.stopEngine()
+                        this.sync()
+                    }
+                    break
+                }
                 case 'progress': {
                     if (this.progress) {
                         this.progress.bytes = ev.bytes || 0
@@ -1065,6 +1172,10 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
                 case 'fatal': {
                     if (this.connectTimer) { clearTimeout(this.connectTimer); this.connectTimer = null }
                     this.connected = false
+                    this.targeted = false
+                    this.targetCommand = ''
+                    this.targetBusy = false
+                    this.targetDialogOpen = false
                     if (this.status !== 'error') {
                         this.status = 'error'
                         this.errorMessage = ev.message || '传输引擎异常退出'
@@ -1110,7 +1221,7 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
     }
 
     private pollTerminal (): void {
-        if (this.destroyed || this.busy || this.switching) { return }
+        if (this.destroyed || this.busy || this.switching || this.targeted) { return }
         if (this.status !== 'ready' || !this.resources.length) { return }
         const frag = this.detectTerminalFragment()
         if (!frag) { return }
@@ -1194,6 +1305,11 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
     onResourceChange (ev: Event): void {
         const v = (ev.target as HTMLSelectElement).value
         if (!v || v === this.resource) { return }
+        if (this.targeted) {
+            this.opError = '当前在容器中，请先点「返回」退出容器再切换资源'
+            this.sync()
+            return
+        }
         if (this.busy) {
             this.opError = '传输进行中，稍后再切换资源'
             this.sync()
@@ -1310,7 +1426,7 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
     }
 
     private dialogOpen (): boolean {
-        return !!(this.renameTarget || this.inputDialog || this.deleteDialog || this.conflictDialog || this.uploadConflictDialog || this.permDialog || this.dirPicker || this.quickMenuOpen || this.quickConfirm || this.quickResult)
+        return !!(this.renameTarget || this.inputDialog || this.deleteDialog || this.conflictDialog || this.uploadConflictDialog || this.permDialog || this.dirPicker || this.quickMenuOpen || this.quickConfirm || this.quickResult || this.targetDialogOpen)
     }
 
     private menuHeight (menu: { x: number, y: number, entry: Entry | null }): number {
@@ -2245,7 +2361,9 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
     @HostListener('document:keydown', ['$event'])
     onDocumentKeydown (ev: KeyboardEvent): void {
         if (ev.key === 'Escape') {
-            if (this.quickConfirm) {
+            if (this.targetDialogOpen) {
+                this.cancelTargetDialog()
+            } else if (this.quickConfirm) {
                 this.cancelQuickConfirm()
             } else if (this.quickMenuOpen) {
                 this.closeQuickMenu()
@@ -2927,6 +3045,90 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         if (warning && this.engine === eng && seq === this.startSeq) {
             this.opError = warning
             this.zone.run(() => this.sync())
+        }
+    }
+
+    onTargetButton (): void {
+        if (!this.connected || this.busy || this.switching || this.targetBusy) { return }
+        if (this.targeted) {
+            void this.exitTarget()
+            return
+        }
+        this.openTargetDialog()
+    }
+
+    openTargetDialog (): void {
+        if (!this.connected || this.busy || this.switching || this.targetBusy) { return }
+        this.contextMenu = null
+        this.targetDialogOpen = true
+        this.targetError = ''
+        if (!this.targetInput) { this.targetInput = this.targetCommand || '' }
+        this.sync()
+        setTimeout(() => this.focusDialogInput('.st-target-input'), 0)
+    }
+
+    cancelTargetDialog (): void {
+        if (this.targetBusy) { return }
+        this.targetDialogOpen = false
+        this.targetError = ''
+        this.sync()
+    }
+
+    onTargetInput (ev: Event): void {
+        this.targetInput = (ev.target as HTMLInputElement).value
+        if (this.targetError) {
+            this.targetError = ''
+            this.sync()
+        }
+    }
+
+    async confirmTarget (): Promise<void> {
+        const eng = this.engine
+        const cmd = (this.targetInput || '').trim()
+        if (!eng || !this.connected || this.busy || this.targetBusy) { return }
+        if (!cmd) {
+            this.targetError = '请输入进入目标的命令'
+            this.sync()
+            return
+        }
+        this.targetBusy = true
+        this.targetError = ''
+        this.targetInput = cmd
+        this.contextMenu = null
+        this.sync()
+        try {
+            await eng.request('enterTarget', { command: cmd }, 0)
+            this.targetBusy = false
+            this.targetDialogOpen = false
+            this.sync()
+        } catch (e) {
+            // A typo or a command that exits immediately should be fixable here without
+            // dropping the login connection. Nothing is transferred while the dialog stays open.
+            this.targetBusy = false
+            this.targetError = '进入失败: ' + errMsg(e)
+            this.targetDialogOpen = true
+            this.sync()
+        }
+    }
+
+    async exitTarget (): Promise<void> {
+        const eng = this.engine
+        if (!eng || !this.targeted || this.busy || this.targetBusy) { return }
+        this.targetBusy = true
+        this.targetError = ''
+        this.opError = ''
+        this.contextMenu = null
+        this.sync()
+        try {
+            await eng.request('exitTarget', {}, 0)
+            this.targetBusy = false
+            this.sync()
+        } catch (e) {
+            this.targetBusy = false
+            if (this.status !== 'error') {
+                this.opError = '退出容器失败: ' + errMsg(e)
+            }
+            this.sync()
         }
     }
 

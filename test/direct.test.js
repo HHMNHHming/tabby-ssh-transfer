@@ -134,17 +134,53 @@ function makeServer () {
                     let cwd = root
                     let lineBuf = ''
                     let upload = null
-                    const prompt = () => { try { stream.write('mock@localhost:' + cwd.replace(root, '~') + '$ ') } catch { /* ignore */ } }
+                    let targeted = false
+                    let enterMarker = ''
+                    const loginPid = '10001'
+                    const loginHost = 'mock-login'
+                    const targetPid = '20002'
+                    const targetHost = 'mock-target'
+                    const who = () => (targeted ? { pid: targetPid, host: targetHost } : { pid: loginPid, host: loginHost })
+                    const prompt = () => {
+                        try {
+                            const id = who()
+                            const p = targeted ? `root@${id.host}:${cwd.replace(root, '~')}# ` : `mock@localhost:${cwd.replace(root, '~')}$ `
+                            stream.write(p)
+                        } catch { /* ignore */ }
+                    }
                     prompt()
                     const run = (line) => {
                         if (process.env.QFT_DEBUG) { console.error('[mock] line:', JSON.stringify(line)) }
+                        const tw = line.match(/^M=([A-Za-z0-9]+); echo \$\{M\}_RUN; ([\s\S]*); echo \$\{M\}_EXIT:\$\?$/)
+                        if (tw) {
+                            enterMarker = tw[1]
+                            targeted = true
+                            stream.write(`${enterMarker}_RUN\r\n`)
+                            prompt()
+                            return true
+                        }
+                        if (targeted && line.trim() === 'exit') {
+                            const marker = enterMarker
+                            targeted = false
+                            stream.write(`${marker}_EXIT:0\r\n`)
+                            prompt()
+                            return true
+                        }
                         const m = line.match(/^M=([A-Za-z0-9]+); echo \$\{M\}_B; ([\s\S]*); echo \$\{M\}_E$/)
                         if (m) {
                             const M = m[1]
                             const inner = m[2]
                             if (process.env.QFT_DEBUG) { console.error('[mock] inner:', JSON.stringify(inner)) }
                             let out = ''
-                            if (inner === 'pwd') {
+                            const im = inner.match(/^echo ([A-Za-z0-9]+)_ID:\$\$:\$\(cat \/proc\/sys\/kernel\/hostname 2>\/dev\/null \|\| hostname 2>\/dev\/null\)$/)
+                            const pm = inner.match(/^pwd; echo ([A-Za-z0-9]+)_T:\$\$:\$\(cat \/proc\/sys\/kernel\/hostname 2>\/dev\/null \|\| hostname 2>\/dev\/null\)$/)
+                            if (im) {
+                                const id = who()
+                                out = `${im[1]}_ID:${id.pid}:${id.host}`
+                            } else if (pm) {
+                                const id = who()
+                                out = `${cwd}\n${pm[1]}_T:${id.pid}:${id.host}`
+                            } else if (inner === 'pwd') {
                                 out = cwd
                             } else {
                                 const lm = inner.match(/^\( cd -- '([^']*)' 2>\/dev\/null && printf 'PWD:%s\\n' "\$PWD" && find/)
@@ -261,7 +297,7 @@ server.listen(PORT, '127.0.0.1', () => {
         try { fs.rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ }
         process.exit(code === 0 ? 0 : 1)
     }
-    const child = spawn(process.execPath, [path.join(__dirname, 'engine.harness.js'), '--host', '127.0.0.1', '--port', String(PORT), '--user', 'mock', '--resource', '2', '--size', String(1024 * 1024), '--context', '--base', path.join(root, 'ctx')], {
+    const child = spawn(process.execPath, [path.join(__dirname, 'engine.harness.js'), '--host', '127.0.0.1', '--port', String(PORT), '--user', 'mock', '--resource', '2', '--size', String(1024 * 1024), '--context', '--base', path.join(root, 'ctx'), '--target', 'bash --noprofile --norc'], {
         stdio: 'inherit',
         env: { ...process.env, TABBY_TRANSFER_PASSWORD: 'mockpass' },
     })
