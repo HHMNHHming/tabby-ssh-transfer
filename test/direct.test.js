@@ -188,6 +188,14 @@ function makeServer () {
                                     const l = listDir(lm[1])
                                     if (l) { out = `PWD:${l.pwd}\n${l.b64}` }
                                 } else {
+                                    const sm = inner.match(/^stat -c %s -- '([^']*)' 2>&1$/)
+                                    if (sm) {
+                                        try {
+                                            out = String(fs.statSync(sm[1]).size)
+                                        } catch (e) {
+                                            out = `stat: cannot stat '${sm[1]}': No such file or directory`
+                                        }
+                                    } else {
                                     const mm = inner.match(/^stat -c %s -- '([^']*)' 2>&1; sha256sum -- '([^']*)' 2>&1$/)
                                     if (mm) {
                                         try {
@@ -218,6 +226,7 @@ function makeServer () {
                                             }
                                         }
                                     }
+                                    }
                                 }
                             }
                             stream.write(`${M}_B\r\n${out}\r\n${M}_E\r\n`)
@@ -229,6 +238,16 @@ function makeServer () {
                             const M = dm[1]
                             let b64 = ''
                             try { b64 = zlib.gzipSync(fs.readFileSync(dm[2]), { level: 1 }).toString('base64') } catch { /* missing file -> empty */ }
+                            stream.write(`${M}_BEGIN\r\n${b64}\r\n${M}_END\r\n`)
+                            prompt()
+                            return true
+                        }
+                        const sdm = line.match(/^M=([A-Za-z0-9]+); echo \$\{M\}_BEGIN; head -c (\d+) -- '([^']*)' \| gzip -1 -c \| base64 -w0; echo; echo \$\{M\}_END$/)
+                        if (sdm) {
+                            const M = sdm[1]
+                            const n = Number(sdm[2])
+                            let b64 = ''
+                            try { b64 = zlib.gzipSync(fs.readFileSync(sdm[3]).subarray(0, n), { level: 1 }).toString('base64') } catch { /* missing file -> empty */ }
                             stream.write(`${M}_BEGIN\r\n${b64}\r\n${M}_END\r\n`)
                             prompt()
                             return true

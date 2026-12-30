@@ -82,7 +82,7 @@ export class EngineClient {
             case 'list':
                 return eng.list(payload.path || '/')
             case 'download':
-                return eng.download(payload.path, payload.localDir, payload.localName)
+                return eng.download(payload.path, payload.localDir, payload.localName, { verify: payload.verify !== false })
             case 'upload':
                 return eng.upload(payload.localPath, payload.remoteDir, payload.remoteName)
             case 'mkdirp':

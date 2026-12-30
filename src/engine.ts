@@ -69,6 +69,12 @@ export interface DownloadResult {
     bytes: number
     sha256: string
     seconds: number
+    verified?: boolean
+}
+
+export interface DownloadOptions {
+    /** When false, download a length snapshot without SHA-256 / size verification (for files still being written). */
+    verify?: boolean
 }
 
 export interface UploadResult {
@@ -677,9 +683,12 @@ export class SshTransferEngine {
         return { path: pwd || dir, entries }
     }
 
-    async download (remotePath: string, localDir: string, localName?: string): Promise<DownloadResult> {
-        const meta = await this.remoteMeta(remotePath)
+    async download (remotePath: string, localDir: string, localName?: string, opts: DownloadOptions = {}): Promise<DownloadResult> {
+        const verify = opts.verify !== false
         if (!localDir) { throw new Error('缺少 localDir') }
+        const meta = verify
+            ? await this.remoteMeta(remotePath)
+            : { sha256: '', size: await this.remoteSize(remotePath) }
         fs.mkdirSync(localDir, { recursive: true })
         fs.accessSync(localDir, fs.constants.W_OK)
         const remoteName = path.posix.basename(String(remotePath).replace(/\/+$/, '')) || 'download.bin'
@@ -756,11 +765,15 @@ export class SshTransferEngine {
                     let localSize = -1
                     try { localSize = fs.statSync(tmp).size } catch { /* ignore */ }
                     const sha = hasher.digest('hex')
-                    if (sha.toLowerCase() !== meta.sha256) { cleanup(); reject(new Error(`sha256 校验失败: 本地 ${sha} != 远端 ${meta.sha256}`)); return }
-                    if (localSize !== meta.size) { cleanup(); reject(new Error(`文件大小不一致: 本地 ${localSize} != 远端 ${meta.size}`)); return }
+                    if (verify) {
+                        if (sha.toLowerCase() !== meta.sha256) { cleanup(); reject(new Error(`sha256 校验失败: 本地 ${sha} != 远端 ${meta.sha256}`)); return }
+                        if (localSize !== meta.size) { cleanup(); reject(new Error(`文件大小不一致: 本地 ${localSize} != 远端 ${meta.size}`)); return }
+                    } else if (localSize < 0) {
+                        cleanup(); reject(new Error('本地文件写入失败')); return
+                    }
                     try { fs.renameSync(tmp, dest) } catch (e) { cleanup(); reject(e); return }
-                    this.emit({ ev: 'progress', phase: 'download', bytes: localSize, total: meta.size })
-                    resolve({ localPath: dest, bytes: localSize, sha256: sha, seconds: (Date.now() - t0) / 1000 })
+                    this.emit({ ev: 'progress', phase: 'download', bytes: localSize, total: verify ? meta.size : localSize })
+                    resolve({ localPath: dest, bytes: localSize, sha256: sha, seconds: (Date.now() - t0) / 1000, verified: verify })
                 })
                 gunzip.end()
                 // If the channel was paused for backpressure, make sure it resumes once the
@@ -795,7 +808,10 @@ export class SshTransferEngine {
                 fail: (err: Error) => fail(err),
             }
             try {
-                this.writeRaw(`M=${M}; echo \${M}_BEGIN; gzip -1 -c -- ${shq(remotePath)} | base64 -w0; echo; echo \${M}_END\r`)
+                const reader = verify
+                    ? `gzip -1 -c -- ${shq(remotePath)}`
+                    : `head -c ${meta.size} -- ${shq(remotePath)} | gzip -1 -c`
+                this.writeRaw(`M=${M}; echo \${M}_BEGIN; ${reader} | base64 -w0; echo; echo \${M}_END\r`)
             } catch (e) { fail(e) }
         })
     }
@@ -1436,6 +1452,15 @@ export class SshTransferEngine {
                 .on('error', (e) => { if (!done) { done = true; reject(e) } })
                 .on('end', () => { if (!done) { done = true; resolve(h.digest('hex')) } })
         })
+    }
+
+    private async remoteSize (remotePath: string): Promise<number> {
+        const q = shq(remotePath)
+        const out = await this.execText(`stat -c %s -- ${q} 2>&1`, 30000)
+        const lines = out.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+        const sizeLine = lines.find(l => /^\d+$/.test(l))
+        if (sizeLine === undefined) { throw new Error('远端文件不可读或不存在: ' + remotePath + (lines.length ? '\n' + lines.slice(0, 3).join('\n') : '')) }
+        return Number(sizeLine)
     }
 
     private async remoteMeta (remotePath: string): Promise<{ sha256: string, size: number }> {

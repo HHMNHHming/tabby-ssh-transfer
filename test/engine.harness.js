@@ -131,6 +131,15 @@ async function main () {
     if (dl.bytes !== size) { throw new Error(`download size mismatch ${dl.bytes} != ${size}`) }
     console.log('SHA MATCH', localSha)
 
+    // Snapshot (no-verify) download: reads exactly the current length with head -c and skips
+    // SHA-256/size verification. Used for files still being written.
+    const sdl = await eng.download(rn.newPath, testDir, 'qft-snapshot.bin', { verify: false })
+    console.log('SNAPSHOT DOWNLOAD', JSON.stringify(sdl))
+    const snapSha = crypto.createHash('sha256').update(fs.readFileSync(sdl.localPath)).digest('hex')
+    if (snapSha !== localSha) { throw new Error('snapshot download sha mismatch') }
+    if (sdl.bytes !== size || sdl.verified !== false) { throw new Error(`snapshot download result wrong: ${JSON.stringify(sdl)}`) }
+    console.log('SNAPSHOT SHA MATCH', snapSha)
+
     if (process.argv.includes('--context')) {
         const base = arg('base', '/tmp/qft-dctx-' + crypto.randomBytes(4).toString('hex'))
         await eng.createDirectory(base)

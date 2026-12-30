@@ -200,6 +200,7 @@ function uniqueLocalDir (dir: string, name: string): string {
         <div class="st-ctx-title">{{contextMenu.entry ? contextMenu.entry.name : cwd}}</div>
         <ng-container *ngIf="contextMenu.entry as e">
             <button class="st-ctx-item" *ngIf="e.type !== 'd'" (click)="downloadFromMenu()"><i class="fas fa-download"></i> 下载</button>
+            <button class="st-ctx-item" *ngIf="e.type !== 'd'" (click)="downloadCurrentFromMenu()" title="用于正在写入的文件：按点击时的长度下载，不校验 SHA-256 和大小"><i class="fas fa-download"></i> 下载当前内容（不校验）</button>
             <button class="st-ctx-item" *ngIf="e.type === 'd'" (click)="downloadFolderFromMenu()"><i class="fas fa-download"></i> 下载文件夹</button>
             <button class="st-ctx-item" (click)="openInputDialogFromMenu('newFile')"><i class="fas fa-file"></i> 新建文件…</button>
             <button class="st-ctx-item" (click)="openInputDialogFromMenu('newDir')"><i class="fas fa-folder-plus"></i> 新建文件夹…</button>
@@ -1490,6 +1491,13 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         this.download(entry.name).catch(() => { /* handled */ })
     }
 
+    downloadCurrentFromMenu (): void {
+        const entry = this.contextMenu?.entry
+        this.closeContextMenu()
+        if (!entry || entry.type === 'd' || this.busy) { return }
+        this.download(entry.name, false).catch(() => { /* handled */ })
+    }
+
     downloadFolderFromMenu (): void {
         const entry = this.contextMenu?.entry
         this.closeContextMenu()
@@ -2477,11 +2485,11 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
         this.sync()
     }
 
-    async download (name: string): Promise<void> {
-        await this.downloadMany([name])
+    async download (name: string, verify = true): Promise<void> {
+        await this.downloadMany([name], verify)
     }
 
-    private async downloadMany (names: string[]): Promise<void> {
+    private async downloadMany (names: string[], verify = true): Promise<void> {
         const eng = this.engine
         if (!eng || !this.connected || this.busy || !names.length) { return }
         const cfg = this.cfg()
@@ -2508,12 +2516,13 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
                 this.progress = { phase: 'download', name, bytes: 0, total: entry?.size || 0, index: i + 1, count: total }
                 this.zone.run(() => this.sync())
                 try {
-                    const r = await eng.request('download', { path: remotePath, localDir }, 0)
+                    const r = await eng.request('download', { path: remotePath, localDir, verify }, 0)
                     okCount++
                     totalBytes += Number(r.bytes || 0)
                     totalSeconds += Number(r.seconds || 0)
                     if (total === 1) {
-                        this.lastMessage = `已下载 ${name} → ${r.localPath}（${this.formatSize(r.bytes)}，${Number(r.seconds || 0).toFixed(1)}s）`
+                        const suffix = verify ? '' : '，未校验'
+                        this.lastMessage = `${verify ? '已下载' : '已下载当前内容'} ${name} → ${r.localPath}（${this.formatSize(r.bytes)}，${Number(r.seconds || 0).toFixed(1)}s${suffix}）`
                     }
                 } catch (e) {
                     if (this.cancelRequested) { throw e }
@@ -2524,7 +2533,7 @@ export class TransferPanelComponent implements OnInit, OnDestroy {
             }
             if (total > 1) {
                 if (okCount) {
-                    this.lastMessage = `已下载 ${okCount}/${total} 个文件 → ${localDir}（共 ${this.formatSize(totalBytes)}，${totalSeconds.toFixed(1)}s）`
+                    this.lastMessage = `${verify ? '已下载' : '已下载当前内容'} ${okCount}/${total} 个文件 → ${localDir}（共 ${this.formatSize(totalBytes)}，${totalSeconds.toFixed(1)}s${verify ? '' : '，未校验'}）`
                 }
                 if (failures.length) {
                     this.opError = `有 ${failures.length} 个文件下载失败: ` + failures.join('；')
