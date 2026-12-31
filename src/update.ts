@@ -8,7 +8,7 @@
  *
  * Network checks are deliberately throttled:
  *   - automatic check when opening the settings page: at most once every 6 hours
- *   - manual "check" button: at most once every 10 minutes
+ *   - manual "check" button: at most once every 10 seconds
  * The last result is cached in localStorage so restarting Tabby does not re-request.
  */
 import * as https from 'https'
@@ -40,7 +40,7 @@ export interface CheckUpdateOptions {
 
 const CACHE_KEY = 'tabby-ssh-transfer.update-cache.v1'
 const AUTO_INTERVAL_MS = 6 * 60 * 60 * 1000
-const MANUAL_INTERVAL_MS = 10 * 60 * 1000
+const MANUAL_INTERVAL_MS = 10 * 1000
 const REQUEST_TIMEOUT_MS = 8000
 const MAX_BODY = 512 * 1024
 
@@ -175,7 +175,7 @@ function buildInfo (latest: string, checkedAt: number, source: string): UpdateIn
 
 /**
  * Return the current update state. With the default fetcher, a fresh cached result is used
- * according to the mode (6 h auto / 10 min manual); pass `mode: 'manual'` from the button.
+ * according to the mode (6 h auto / 10 s manual); pass `mode: 'manual'` from the button.
  */
 export async function checkForUpdate (opts: CheckUpdateOptions = {}): Promise<UpdateInfo> {
     const mode = opts.mode || 'auto'

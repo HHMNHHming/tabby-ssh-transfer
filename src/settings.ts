@@ -46,7 +46,7 @@ import { checkForUpdate, CURRENT_VERSION, peekUpdateCache, UpdateInfo } from './
                     <div class="st-name">版本更新</div>
                     <div class="st-help">
                         当前版本 <code>{{ currentVersion }}</code>。检查 npm 上是否有新版本；发现新版本后，点击按钮会打开
-                        Tabby 的「设置 → 插件」页，在插件市场中更新。自动检查最多每 6 小时一次，手动检查 10 分钟内不会重复请求。
+                        Tabby 的「设置 → 插件」页，在插件市场中更新。自动检查最多每 6 小时一次，手动检查 10 秒内不会重复请求。
                     </div>
                 </div>
                 <div class="st-ctrl">
