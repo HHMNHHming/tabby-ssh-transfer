@@ -57,6 +57,9 @@ function chmodTree (p, mode, recursive) {
     }
 }
 function runExtended (inner) {
+    if (inner.startsWith("printf 'QFT_CAPS'")) {
+        return 'QFT_CAPS base64=1 hexdump=1 awk=1 tr=1 stat=1 stty=1 ls=1 date=1 cut=1 wc=1 head=1 findprintf=1'
+    }
     let m = inner.match(/^if \[ ! -e '([^']*)' \] && \[ ! -L '([^']*)' \]; then echo QFT_ST_MISSING; else stat -c 'QFT_ST %a\|%U\|%G\|%s' -- '([^']*)' 2>&1; if \[ -d '([^']*)' \]; then echo QFT_ST_DIR; else echo QFT_ST_FILE; fi; if \[ -L '([^']*)' \]; then echo QFT_ST_LINK; fi; fi$/)
     if (m) {
         const p = m[1]
@@ -143,7 +146,7 @@ function makeServer () {
                     const prompt = () => {
                         try {
                             const id = who()
-                            const p = depth ? `root@${id.host}:${cwd.replace(root, '~')}# ` : `mock@localhost:${cwd.replace(root, '~')}$ `
+                            const p = depth ? `\x1b]0;mock-${depth}\x07root@${id.host}:${cwd.replace(root, '~')}# \x1b]0;tail\x07` : `mock@localhost:${cwd.replace(root, '~')}$ `
                             stream.write(p)
                         } catch { /* ignore */ }
                     }

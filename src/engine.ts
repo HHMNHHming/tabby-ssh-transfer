@@ -107,6 +107,22 @@ export interface UsersGroups {
     groups: string[]
 }
 
+/** Tools discovered on the current remote shell (probed once per shell level). */
+interface RemoteCaps {
+    base64: boolean
+    hexdump: boolean
+    awk: boolean
+    tr: boolean
+    stat: boolean
+    stty: boolean
+    ls: boolean
+    date: boolean
+    cut: boolean
+    wc: boolean
+    head: boolean
+    findPrintf: boolean
+}
+
 type Phase = 'starting' | 'boot' | 'wait-select' | 'entering' | 'targeting' | 'returning' | 'ready' | 'closed'
 
 /** One shell level reached by typing a command (kubectl exec / ssh ...). */
@@ -178,6 +194,7 @@ export class SshTransferEngine {
     private bootTimer: any = null
     private keepaliveTimer: any = null
     private lastActivity = 0
+    private caps: RemoteCaps | null = null
     private readonly keepaliveMs: number
     private closed = false
     private streamClosed = false
@@ -207,6 +224,7 @@ export class SshTransferEngine {
             return
         }
         this.phase = 'boot'
+        this.caps = null
         const client = new Client()
         this.client = client
         client.on('ready', () => {
@@ -377,6 +395,7 @@ export class SshTransferEngine {
             this.targetMarker = M
             this.home = cwd
             this.targetSecrets = []
+            this.caps = null
             this.log(`target ready: depth=${this.targetStack.length} pid=${id.pid} host=${id.host || '?'} cwd=${cwd}`)
             this.emit({ ev: 'target', targeted: true, cwd: this.home, command: cmd, depth: this.targetStack.length })
             this.lastActivity = Date.now()
@@ -621,33 +640,48 @@ export class SshTransferEngine {
         const p = normRemote(remotePath)
         if (!p) { throw new Error('缺少路径') }
         const q = shq(p)
+        const caps = await this.ensureCaps()
         const out = await this.execText(
             `if [ ! -e ${q} ] && [ ! -L ${q} ]; then echo QFT_ST_MISSING; else ` +
-            `stat -c 'QFT_ST %a|%U|%G|%s' -- ${q} 2>&1; ` +
+            (caps.stat
+                ? `stat -c 'QFT_ST %a|%U|%G|%s' -- ${q} 2>&1; `
+                : `ls -ld -- ${q} 2>&1; `) +
             `if [ -d ${q} ]; then echo QFT_ST_DIR; else echo QFT_ST_FILE; fi; ` +
             `if [ -L ${q} ]; then echo QFT_ST_LINK; fi; fi`,
             60000,
         )
         const lines = out.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
-        if (lines.includes('QFT_ST_MISSING') || (!lines.some(l => l.startsWith('QFT_ST ')) && !lines.includes('QFT_ST_DIR') && !lines.includes('QFT_ST_FILE'))) {
-            if (lines.includes('QFT_ST_MISSING')) {
-                return { path: p, exists: false, isDir: false, isSymlink: false, mode: 0, owner: '', group: '', size: 0 }
-            }
-            throw new Error('读取文件信息失败: ' + (out || '').trim())
+        if (lines.includes('QFT_ST_MISSING')) {
+            return { path: p, exists: false, isDir: false, isSymlink: false, mode: 0, owner: '', group: '', size: 0 }
         }
-        const stLine = lines.find(l => l.startsWith('QFT_ST '))
-        if (!stLine) { throw new Error('读取文件信息失败: ' + (out || '').trim()) }
-        const parts = stLine.slice('QFT_ST '.length).split('|')
-        const mode = parseInt(parts[0] || '0', 8)
+        if (caps.stat) {
+            const stLine = lines.find(l => l.startsWith('QFT_ST '))
+            if (!stLine) { throw new Error('读取文件信息失败: ' + (out || '').trim()) }
+            const parts = stLine.slice('QFT_ST '.length).split('|')
+            const mode = parseInt(parts[0] || '0', 8)
+            return {
+                path: p,
+                exists: true,
+                isDir: lines.includes('QFT_ST_DIR'),
+                isSymlink: lines.includes('QFT_ST_LINK'),
+                mode: isNaN(mode) ? 0 : mode,
+                owner: (parts[1] || '').trim(),
+                group: (parts[2] || '').trim(),
+                size: Number(parts[3] || 0) || 0,
+            }
+        }
+        const lsLine = lines.find(l => /^[-dlbcps][rwxStTs-]{9}/.test(l))
+        if (!lsLine) { throw new Error('读取文件信息失败: ' + (out || '').trim()) }
+        const cols = lsLine.trim().split(/\s+/)
         return {
             path: p,
             exists: true,
             isDir: lines.includes('QFT_ST_DIR'),
             isSymlink: lines.includes('QFT_ST_LINK'),
-            mode: isNaN(mode) ? 0 : mode,
-            owner: (parts[1] || '').trim(),
-            group: (parts[2] || '').trim(),
-            size: Number(parts[3] || 0) || 0,
+            mode: modeFromLs(cols[0] || ''),
+            owner: cols[2] || '',
+            group: cols[3] || '',
+            size: Number(cols[4] || 0) || 0,
         }
     }
 
@@ -707,15 +741,48 @@ export class SshTransferEngine {
 
     async list (p: string): Promise<{ path: string, entries: RemoteEntry[] }> {
         const dir = p || '.'
+        const caps = await this.ensureCaps()
+        const useBase64 = caps.base64
+        const useHex = !useBase64 && caps.hexdump
+        if (!useBase64 && !useHex) {
+            throw new Error('目标环境缺少 base64 或 hexdump，无法读取目录')
+        }
+        let listing: string
+        if (caps.findPrintf) {
+            listing = `find . -mindepth 1 -maxdepth 1 -printf '%y\\t%s\\t%T@\\t%f\\0' 2>/dev/null`
+        } else {
+            if (!caps.ls || !caps.date || !caps.cut) {
+                throw new Error('目标环境的 find 不支持 -printf，且缺少 ls/date/cut，无法读取目录')
+            }
+            // BusyBox find has no -printf: build the same NUL separated records with a
+            // plain shell loop. Globs include dotfiles but never '.' / '..'.
+            listing = `for f in ./* ./.[!.]* ./..?*; do if [ ! -e "$f" ] && [ ! -L "$f" ]; then continue; fi; ` +
+                `if [ -L "$f" ]; then y=l; elif [ -d "$f" ]; then y=d; else y=f; fi; ` +
+                `s=$(ls -ld "$f" 2>/dev/null | { read -r _p _l _o _g s _r; printf '%s' "$s"; }); ` +
+                `m=$(date -r "$f" +%s 2>/dev/null); ` +
+                `printf '%s\\t%s\\t%s\\t%s\\0' "$y" "\${s:-0}" "\${m:-0}" "\${f#./}"; done`
+        }
+        const encode = useBase64 ? 'base64 -w0' : `hexdump -v -e '1/1 "%02x"'`
+        const listCmd = caps.findPrintf && useBase64
+            ? `find . -mindepth 1 -maxdepth 1 -printf '%y\\t%s\\t%T@\\t%f\\0' 2>/dev/null | base64 -w0`
+            : `{ ${listing}; } | ${encode}`
         const out = await this.execText(
-            `( cd -- ${shq(dir)} 2>/dev/null && printf 'PWD:%s\\n' "$PWD" && find . -mindepth 1 -maxdepth 1 -printf '%y\\t%s\\t%T@\\t%f\\0' 2>/dev/null | base64 -w0 )`,
+            `( cd -- ${shq(dir)} 2>/dev/null && printf 'PWD:%s\\n' "$PWD" && ${listCmd} )`,
             60000,
         )
         if (!out.startsWith('PWD:')) { throw new Error('无法打开目录: ' + dir) }
         const nl = out.indexOf('\n')
         const pwd = out.slice(4, nl < 0 ? out.length : nl).replace(/\r/g, '').trim()
-        const b64 = (nl < 0 ? '' : out.slice(nl + 1)).replace(/[^A-Za-z0-9+/=]/g, '')
-        const buf = Buffer.from(b64, 'base64')
+        const payload = nl < 0 ? '' : out.slice(nl + 1)
+        let buf: Buffer
+        if (useBase64) {
+            const b64 = payload.replace(/[^A-Za-z0-9+/=]/g, '')
+            buf = Buffer.from(b64, 'base64')
+        } else {
+            let hex = payload.replace(/[^0-9a-fA-F]/g, '')
+            if (hex.length % 2) { hex = hex.slice(0, -1) }
+            buf = Buffer.from(hex, 'hex')
+        }
         const entries: RemoteEntry[] = []
         for (const rec of buf.toString('utf8').split('\0')) {
             if (!rec) { continue }
@@ -730,6 +797,12 @@ export class SshTransferEngine {
     async download (remotePath: string, localDir: string, localName?: string, opts: DownloadOptions = {}): Promise<DownloadResult> {
         const verify = opts.verify !== false
         if (!localDir) { throw new Error('缺少 localDir') }
+        const caps = await this.ensureCaps()
+        const useBase64 = caps.base64
+        const useHex = !useBase64 && caps.hexdump
+        if (!useBase64 && !useHex) {
+            throw new Error('目标环境缺少 base64 或 hexdump，无法下载文件')
+        }
         const meta = verify
             ? await this.remoteMeta(remotePath)
             : { sha256: '', size: await this.remoteSize(remotePath) }
@@ -773,12 +846,22 @@ export class SshTransferEngine {
             gunzip.on('error', fail)
 
             const feed = (text: string): void => {
-                const b64 = carry + text.replace(/[^A-Za-z0-9+/=]/g, '')
-                const n = b64.length - (b64.length % 4)
-                if (n <= 0) { carry = b64; return }
-                const chunk = b64.slice(0, n)
-                carry = b64.slice(n)
-                const dec = Buffer.from(chunk, 'base64')
+                let dec: Buffer
+                if (useBase64) {
+                    const b64 = carry + text.replace(/[^A-Za-z0-9+/=]/g, '')
+                    const n = b64.length - (b64.length % 4)
+                    if (n <= 0) { carry = b64; return }
+                    const chunk = b64.slice(0, n)
+                    carry = b64.slice(n)
+                    dec = Buffer.from(chunk, 'base64')
+                } else {
+                    let hex = carry + text.replace(/[^0-9a-fA-F]/g, '')
+                    const n = hex.length - (hex.length % 2)
+                    if (n <= 0) { carry = hex; return }
+                    const chunk = hex.slice(0, n)
+                    carry = hex.slice(n)
+                    dec = Buffer.from(chunk, 'hex')
+                }
                 decodedBytes += dec.length
                 const ok = gunzip.write(dec)
                 if (!ok) {
@@ -796,7 +879,7 @@ export class SshTransferEngine {
                 if (ended || failed) { return }
                 if (carry) {
                     try {
-                        const dec = Buffer.from(carry, 'base64')
+                        const dec = Buffer.from(carry, useBase64 ? 'base64' : 'hex')
                         carry = ''
                         decodedBytes += dec.length
                         gunzip.write(dec)
@@ -855,7 +938,8 @@ export class SshTransferEngine {
                 const reader = verify
                     ? `gzip -1 -c -- ${shq(remotePath)}`
                     : `head -c ${meta.size} -- ${shq(remotePath)} | gzip -1 -c`
-                this.writeRaw(`M=${M}; echo \${M}_BEGIN; ${reader} | base64 -w0; echo; echo \${M}_END\r`)
+                const encoder = useBase64 ? 'base64 -w0' : `hexdump -v -e '1/1 "%02x"'`
+                this.writeRaw(`M=${M}; echo \${M}_BEGIN; ${reader} | ${encoder}; echo; echo \${M}_END\r`)
             } catch (e) { fail(e) }
         })
     }
@@ -871,6 +955,10 @@ export class SshTransferEngine {
         const remoteName = remoteNameIn || path.basename(localPath)
         const dest = remoteDir === '/' ? '/' + remoteName : remoteDir + '/' + remoteName
         const tmp = (remoteDir === '/' ? '' : remoteDir) + '/.tabby-upload-' + crypto.randomBytes(6).toString('hex') + '.part'
+        const caps = await this.ensureCaps()
+        if (!caps.base64 || !caps.stty) {
+            return this.uploadHex(localPath, dest, size, lsha, tmp)
+        }
         const M = RS()
         const RDY = M + '_RDY'
         const RAW = M + '_RAW'
@@ -913,8 +1001,9 @@ export class SshTransferEngine {
                 this.pending = null
                 if (timer) { clearTimeout(timer) }
                 const body = tailBuf.slice(0, ei)
-                const ok = body.includes(OK)
-                const shaMatch = body.match(/[0-9a-f]{64}/i)
+                const okAt = body.lastIndexOf(OK)
+                const ok = okAt >= 0
+                const shaMatch = ok ? body.slice(okAt).match(/[0-9a-f]{64}/i) : null
                 const remoteSha = shaMatch ? shaMatch[0].toLowerCase() : null
                 if (!ok) { reject(new Error('远端写入/移动失败')); return }
                 if (remoteSha && remoteSha !== lsha) { reject(new Error(`上传 sha256 校验失败: 本地 ${lsha} != 远端 ${remoteSha}`)); return }
@@ -991,10 +1080,172 @@ export class SshTransferEngine {
         })
     }
 
+    /**
+     * Upload fallback for minimal shells without base64/stty. Hex is sent as lines
+     * and decoded by `head -c N | tr -d '\n' | awk`; N counts the newline bytes too,
+     * so head stops exactly after the payload. The typescript source is only an
+     * executable sh snippet; the file contents themselves never touch the disk as
+     * text on the remote side.
+     */
+    private async uploadHex (localPath: string, dest: string, size: number, lsha: string, tmp: string): Promise<UploadResult> {
+        const caps = await this.ensureCaps()
+        if (!caps.awk || !caps.tr || !caps.head) {
+            throw new Error('目标环境缺少 base64/stty，且缺少 awk/tr/head，无法上传文件')
+        }
+        const lineLen = 512
+        const hexLen = size * 2
+        const lines = Math.ceil(hexLen / lineLen)
+        const total = hexLen + lines
+        const M = RS()
+        const RDY = M + '_RDY'
+        const OK = M + '_OK'
+        const END = M + '_END'
+        let buf = ''
+        let tailBuf = ''
+        let rdySeen = false
+        let feeding = false
+        let finished = false
+        let bytesSent = 0
+        let sent = 0
+        let lastEmit = 0
+        let timer: any = null
+        const t0 = Date.now()
+
+        return new Promise<UploadResult>((resolve, reject) => {
+            const fail = (err: any): void => {
+                if (finished) { return }
+                finished = true
+                if (timer) { clearTimeout(timer) }
+                this.pending = null
+                try { if (this.stream && !this.streamClosed) { this.stream.write('\x03') } } catch { /* ignore */ }
+                reject(err)
+            }
+            const checkEnd = (): void => {
+                if (finished || feeding) { return }
+                const ei = tailBuf.indexOf(END)
+                if (ei < 0) {
+                    if (tailBuf.length > END.length + 65536) { tailBuf = tailBuf.slice(-(END.length + 1024)) }
+                    return
+                }
+                finished = true
+                this.pending = null
+                if (timer) { clearTimeout(timer) }
+                const body = tailBuf.slice(0, ei)
+                const okAt = body.lastIndexOf(OK)
+                const ok = okAt >= 0
+                const shaMatch = ok ? body.slice(okAt).match(/[0-9a-f]{64}/i) : null
+                const remoteSha = shaMatch ? shaMatch[0].toLowerCase() : null
+                if (!ok) { reject(new Error('远端写入/移动失败')); return }
+                if (remoteSha && remoteSha !== lsha) { reject(new Error(`上传 sha256 校验失败: 本地 ${lsha} != 远端 ${remoteSha}`)); return }
+                resolve({ localPath, remotePath: dest, bytes: size, sha256: lsha, remoteSha, seconds: (Date.now() - t0) / 1000 })
+            }
+            const feed = async (): Promise<void> => {
+                feeding = true
+                let fh: fs.ReadStream | null = null
+                try {
+                    fh = fs.createReadStream(localPath, { highWaterMark: 48 * 1024 })
+                    for await (const chunk of fh) {
+                        if (finished) { return }
+                        const hex = (chunk as Buffer).toString('hex')
+                        let out = ''
+                        for (let i = 0; i < hex.length; i += lineLen) {
+                            out += hex.slice(i, i + lineLen) + '\n'
+                        }
+                        await this.writeP(out)
+                        sent += out.length
+                        bytesSent += (chunk as Buffer).length
+                        const now = Date.now()
+                        if (now - lastEmit > 300 || bytesSent >= size) {
+                            lastEmit = now
+                            this.emit({ ev: 'progress', phase: 'upload', bytes: bytesSent, total: size })
+                        }
+                    }
+                } catch (e) {
+                    fail(e)
+                    return
+                } finally {
+                    try { fh?.destroy() } catch { /* ignore */ }
+                }
+                if (finished) { return }
+                if (sent !== total) { fail(new Error(`上传数据长度异常: 已发送 ${sent} / 预期 ${total}`)); return }
+                feeding = false
+                checkEnd()
+            }
+
+            timer = setTimeout(() => { if (!finished) { fail(new Error('上传超时')) } }, Math.max(10 * 60 * 1000, size * 40))
+
+            this.pending = {
+                consume: (text: string) => {
+                    if (finished) { return }
+                    if (!rdySeen) {
+                        buf += text
+                        const i = buf.indexOf(RDY)
+                        if (i < 0) {
+                            if (buf.length > RDY.length + 8192) { buf = buf.slice(-(RDY.length + 128)) }
+                            return
+                        }
+                        rdySeen = true
+                        tailBuf = buf.slice(i + RDY.length)
+                        buf = ''
+                        this.log(`uploadHex RDY received, sending ${total} hex bytes`)
+                        void (async () => {
+                            // Give head a moment to start reading; the remote pty can
+                            // otherwise echo/buffer the first burst before the consumer exists.
+                            await sleep(120)
+                            if (!finished && !feeding) { await feed() }
+                        })()
+                        return
+                    }
+                    tailBuf += text
+                    checkEnd()
+                },
+                fail: (err: Error) => fail(err),
+            }
+
+            const cmd = `M=${M}; echo \${M}_RDY; head -c ${total} | tr -d '\\n' | LC_ALL=C awk 'BEGIN{s="0123456789abcdef"}{for(i=1;i<=length($0);i+=2){a=index(s,substr($0,i,1))-1;b=index(s,substr($0,i+1,1))-1;if(a>=0&&b>=0)printf "%c", a*16+b}}' > ${shq(tmp)}; if mv -f -- ${shq(tmp)} ${shq(dest)}; then echo \${M}_OK; else echo \${M}_FAIL; fi; sha256sum -- ${shq(dest)}; echo \${M}_END`
+            try { this.writeRaw(cmd + '\r') } catch (e) { fail(e) }
+        })
+    }
+
     // ------------------------------------------------------------------ internals
 
     private cleanText (t: string): string {
-        return t.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\r/g, '')
+        return t.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)/g, '').replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\r/g, '')
+    }
+
+    /**
+     * Detect tools available on the current remote shell. Minimal images
+     * (BusyBox/OpenWrt) may lack base64/stty/stat/find -printf; operations then
+     * fall back to hexdump/hex/awk equivalents. Cached until the shell changes.
+     */
+    private async ensureCaps (): Promise<RemoteCaps> {
+        if (this.caps) { return this.caps }
+        const names = ['base64', 'hexdump', 'awk', 'tr', 'stat', 'stty', 'ls', 'date', 'cut', 'wc', 'head']
+        const out = await this.execText(
+            `printf 'QFT_CAPS'; for c in ${names.join(' ')}; do if command -v $c >/dev/null 2>&1; then printf ' %s=1' $c; else printf ' %s=0' $c; fi; done; ` +
+            `if find . -maxdepth 0 -printf '' >/dev/null 2>&1; then printf ' findprintf=1'; else printf ' findprintf=0'; fi; printf '\\n'`,
+            15000,
+        )
+        const line = out.split(/\r?\n/).find(l => l.includes('QFT_CAPS'))
+        if (!line) {
+            this.log('remote caps probe failed: ' + out.slice(0, 400))
+            throw new Error('无法探测目标环境支持的工具')
+        }
+        const caps: RemoteCaps = {
+            base64: false, hexdump: false, awk: false, tr: false, stat: false, stty: false,
+            ls: false, date: false, cut: false, wc: false, head: false, findPrintf: false,
+        }
+        const map = caps as unknown as Record<string, boolean>
+        for (const tok of line.slice(line.indexOf('QFT_CAPS') + 8).trim().split(/\s+/)) {
+            const eq = tok.indexOf('=')
+            if (eq <= 0) { continue }
+            const k = tok.slice(0, eq)
+            const v = tok.slice(eq + 1) === '1'
+            if (k === 'findprintf') { caps.findPrintf = v } else if (k in map) { map[k] = v }
+        }
+        this.caps = caps
+        this.log('remote caps: ' + JSON.stringify(caps))
+        return caps
     }
 
     private clearTimers (): void {
@@ -1288,6 +1539,7 @@ export class SshTransferEngine {
         const depthBefore = this.targetStack.length
         this.targetStack.pop()
         this.targetPrompt = null
+        this.caps = null
         // Stop watching the old exit marker before restoring the parent. Otherwise the
         // same marker could be matched again on the next chunk.
         const parent = this.currentTarget()
@@ -1318,6 +1570,7 @@ export class SshTransferEngine {
 
     private async restoreParent (code: string, expected: boolean): Promise<void> {
         this.phase = 'returning'
+        this.caps = null
         this.tail = ''
         this.targetWatch = ''
         try {
@@ -1446,6 +1699,7 @@ export class SshTransferEngine {
             await sleep(500)
             const out = await this.execText('pwd', 30000)
             this.home = lastPathLine(out)
+            this.caps = null
             try { await this.captureLoginIdentity() } catch (e) { this.log('login identity: ' + errText(e)) }
             this.emit({ ev: 'selected', cwd: this.home, resources: this.resources, resource: this.selectedIndex })
             e?.resolve(this.home)
@@ -1474,6 +1728,7 @@ export class SshTransferEngine {
             await sleep(300)
             const out = await this.execText('pwd', 30000)
             this.home = lastPathLine(out)
+            this.caps = null
             try { await this.captureLoginIdentity() } catch (e) { this.log('login identity: ' + errText(e)) }
             this.emit({ ev: 'selected', cwd: this.home, resources: [], resource: null, direct: true })
             this.lastActivity = Date.now()
@@ -1575,7 +1830,8 @@ export class SshTransferEngine {
 
     private async remoteSize (remotePath: string): Promise<number> {
         const q = shq(remotePath)
-        const out = await this.execText(`stat -c %s -- ${q} 2>&1`, 30000)
+        const caps = await this.ensureCaps()
+        const out = await this.execText(caps.stat ? `stat -c %s -- ${q} 2>&1` : `wc -c < ${q} 2>&1`, 30000)
         const lines = out.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
         const sizeLine = lines.find(l => /^\d+$/.test(l))
         if (sizeLine === undefined) { throw new Error('远端文件不可读或不存在: ' + remotePath + (lines.length ? '\n' + lines.slice(0, 3).join('\n') : '')) }
@@ -1584,7 +1840,9 @@ export class SshTransferEngine {
 
     private async remoteMeta (remotePath: string): Promise<{ sha256: string, size: number }> {
         const q = shq(remotePath)
-        const out = await this.execText(`stat -c %s -- ${q} 2>&1; sha256sum -- ${q} 2>&1`, 60000)
+        const caps = await this.ensureCaps()
+        const sizeCmd = caps.stat ? `stat -c %s -- ${q} 2>&1` : `wc -c < ${q} 2>&1`
+        const out = await this.execText(`${sizeCmd}; sha256sum -- ${q} 2>&1`, 60000)
         const lines = out.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
         const shaLine = lines.find(l => /^[0-9a-f]{64}\b/i.test(l))
         if (!shaLine) { throw new Error('远端文件不可读或不存在: ' + remotePath + (lines.length ? '\n' + lines.slice(0, 3).join('\n') : '')) }
@@ -1595,6 +1853,21 @@ export class SshTransferEngine {
 
 function errText (e: any): string {
     return (e && e.message) || String(e)
+}
+
+/** Convert the first column of `ls -l` (e.g. drwxr-xr-x) into numeric permission bits. */
+function modeFromLs (perm: string): number {
+    let mode = 0
+    for (let i = 0; i < 9; i++) {
+        const ch = perm[i + 1] || '-'
+        if (ch === 'r' || ch === 'w' || ch === 'x' || ch === 's' || ch === 't') {
+            mode |= 1 << (8 - i)
+        }
+    }
+    if (perm[3] === 's' || perm[3] === 'S') { mode |= 0o4000 }
+    if (perm[6] === 's' || perm[6] === 'S') { mode |= 0o2000 }
+    if (perm[9] === 't' || perm[9] === 'T') { mode |= 0o1000 }
+    return mode
 }
 
 function lastPathLine (out: string): string {
