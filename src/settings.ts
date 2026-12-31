@@ -1,7 +1,8 @@
-import { Component, Inject } from '@angular/core'
-import { ConfigService } from 'tabby-core'
-import { SettingsTabProvider } from 'tabby-settings'
+import { ChangeDetectorRef, Component, Inject, NgZone, OnInit } from '@angular/core'
+import { AppService, ConfigService } from 'tabby-core'
+import { SettingsTabComponent, SettingsTabProvider } from 'tabby-settings'
 import { DEFAULT_QUICK_COMMANDS, QuickCommand } from './config'
+import { checkForUpdate, CURRENT_VERSION, peekUpdateCache, UpdateInfo } from './update'
 
 /**
  * Settings → SSH 快传.
@@ -37,6 +38,26 @@ import { DEFAULT_QUICK_COMMANDS, QuickCommand } from './config'
                         <span class="st-slider"></span>
                     </label>
                     <span class="st-switch-state">{{ enabled ? '已启用' : '已关闭' }}</span>
+                </div>
+            </div>
+
+            <div class="st-row">
+                <div class="st-label">
+                    <div class="st-name">版本更新</div>
+                    <div class="st-help">
+                        当前版本 <code>{{ currentVersion }}</code>。检查 npm 上是否有新版本；发现新版本后，点击按钮会打开
+                        Tabby 的「设置 → 插件」页，在插件市场中更新。自动检查最多每 6 小时一次，手动检查 10 分钟内不会重复请求。
+                    </div>
+                </div>
+                <div class="st-ctrl">
+                    <div class="st-update-line">
+                        <button class="st-update-btn" [class.st-update-new]="updateAvailable" [disabled]="updateChecking" (click)="onUpdateClick()">
+                            <i class="fas" [class.fa-arrow-up]="updateAvailable" [class.fa-sync-alt]="!updateAvailable" [class.fa-spin]="updateChecking"></i>
+                            {{ updateButtonLabel }}
+                        </button>
+                        <span class="st-update-status" [class.st-update-new]="updateAvailable">{{ updateStatusText }}</span>
+                    </div>
+                    <div class="st-hint">只检查 tabby-ssh-transfer 的 npm 版本，不会自动安装</div>
                 </div>
             </div>
 
@@ -370,6 +391,51 @@ import { DEFAULT_QUICK_COMMANDS, QuickCommand } from './config'
             font-size: 12px;
             opacity: .6;
         }
+        .st-update-line {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 10px;
+        }
+        .st-update-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            flex: none;
+            padding: 7px 12px;
+            font-size: 12px;
+            font-family: inherit;
+            line-height: 1.3;
+            color: var(--theme-fg, #ddd);
+            background: var(--theme-bg, #1d1f21);
+            border: 1px solid var(--theme-bg-more-2, #333);
+            border-radius: 7px;
+            cursor: pointer;
+            transition: border-color .15s ease, color .15s ease, background .15s ease;
+        }
+        .st-update-btn:hover:not(:disabled) {
+            border-color: var(--theme-primary, #2f6feb);
+            color: var(--theme-primary, #2f6feb);
+        }
+        .st-update-btn:disabled { opacity: .55; cursor: default; }
+        .st-update-btn.st-update-new {
+            color: var(--theme-primary-fg, #fff);
+            background: var(--theme-primary, #2f6feb);
+            border-color: var(--theme-primary, #2f6feb);
+        }
+        .st-update-btn.st-update-new:hover:not(:disabled) {
+            color: var(--theme-primary-fg, #fff);
+        }
+        .st-update-status {
+            font-size: 12px;
+            line-height: 1.5;
+            opacity: .62;
+        }
+        .st-update-status.st-update-new {
+            color: var(--theme-primary, #2f6feb);
+            opacity: 1;
+            font-weight: 600;
+        }
         .st-ctrl-width {
             display: flex;
             align-items: center;
@@ -389,8 +455,87 @@ import { DEFAULT_QUICK_COMMANDS, QuickCommand } from './config'
         }
     `],
 })
-export class TransferSettingsComponent {
-    constructor (@Inject(ConfigService) public config: ConfigService) {}
+export class TransferSettingsComponent implements OnInit {
+    currentVersion = CURRENT_VERSION
+    updateInfo: UpdateInfo | null = null
+    updateChecking = false
+    updateError = ''
+
+    constructor (
+        @Inject(ConfigService) public config: ConfigService,
+        @Inject(AppService) private app: AppService,
+        @Inject(NgZone) private zone: NgZone,
+        @Inject(ChangeDetectorRef) private cdr: ChangeDetectorRef,
+    ) {}
+
+    ngOnInit (): void {
+        // Render the last cached result immediately, then refresh if it is stale.
+        try { this.updateInfo = peekUpdateCache() } catch { /* ignore */ }
+        void this.refreshUpdate('auto')
+    }
+
+    get updateAvailable (): boolean {
+        return !!this.updateInfo && this.updateInfo.updateAvailable
+    }
+
+    get updateButtonLabel (): string {
+        if (this.updateChecking) { return '检查中...' }
+        return this.updateAvailable ? '前往插件市场' : '检查更新'
+    }
+
+    get updateStatusText (): string {
+        if (this.updateChecking) { return '正在检查更新...' }
+        if (this.updateError) { return '检查更新失败：' + this.updateError }
+        const info = this.updateInfo
+        if (!info) { return '尚未检查' }
+        if (info.updateAvailable) { return `发现新版本 ${info.latest}（当前 ${info.current}）` }
+        return `已是最新版本（当前 ${info.current}）`
+    }
+
+    async refreshUpdate (mode: 'auto' | 'manual'): Promise<void> {
+        if (this.updateChecking) { return }
+        this.updateChecking = true
+        this.updateError = ''
+        this.zone.run(() => this.cdr.markForCheck())
+        try {
+            const info = await checkForUpdate({ mode })
+            this.zone.run(() => {
+                this.updateInfo = info
+                this.updateChecking = false
+                this.cdr.markForCheck()
+            })
+        } catch (e) {
+            const msg = (e && (e as Error).message) || String(e)
+            this.zone.run(() => {
+                this.updateChecking = false
+                this.updateError = msg
+                this.cdr.markForCheck()
+            })
+        }
+    }
+
+    onUpdateClick (): void {
+        if (this.updateAvailable) {
+            this.openPluginManager()
+            return
+        }
+        void this.refreshUpdate('manual')
+    }
+
+    private openPluginManager (): void {
+        try {
+            this.app.openNewTabRaw({
+                type: SettingsTabComponent,
+                inputs: { activeTab: 'plugins' },
+            })
+        } catch (e) {
+            const msg = (e && (e as Error).message) || String(e)
+            this.zone.run(() => {
+                this.updateError = '无法打开插件页：' + msg
+                this.cdr.markForCheck()
+            })
+        }
+    }
 
     private cfg (): any {
         return this.config.store?.sshTransfer || {}

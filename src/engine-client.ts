@@ -68,6 +68,16 @@ export class EngineClient {
         try { this.engine?.cancel(message) } catch { /* ignore */ }
     }
 
+    /** Answer a target-entry password/confirmation prompt. Bypasses the request queue. */
+    supplyTargetPassword (password: string): void {
+        this.engine?.supplyTargetPassword(password)
+    }
+
+    /** Abort an in-progress target entry. Bypasses the request queue. */
+    abortTargetEntry (): void {
+        this.engine?.abortTargetEntry()
+    }
+
     destroy (): void {
         if (this.destroyed) { return }
         this.destroyed = true

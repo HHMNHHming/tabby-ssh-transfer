@@ -6,6 +6,7 @@ node_modules/
 dist/
 dist-offline/
 test/build/
+test/build-update/
 *.tgz
 
 # internal screenshots / local notes

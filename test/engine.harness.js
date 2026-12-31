@@ -17,6 +17,8 @@ function arg (name, def) {
 }
 const password = process.env.TABBY_TRANSFER_PASSWORD || ''
 const targetCmd = arg('target', '')
+const target2Cmd = arg('target2', '')
+const targetPassword = arg('target-password', '')
 const host = arg('host', process.env.TABBY_TRANSFER_HOST || '')
 const user = arg('user', process.env.TABBY_TRANSFER_USER || '')
 const keyPath = arg('key', '')
@@ -56,6 +58,10 @@ const eng = new SshTransferEngine(opts, ev => {
     if (ev.ev === 'selected') { selectedResolve(ev) }
     if (ev.ev === 'error' && ev.message && !ev.id) { selectedReject(new Error(ev.message)) }
     if (ev.ev === 'fatal') { selectedReject(new Error(ev.message || 'fatal')) }
+    if (ev.ev === 'target-prompt' && targetPassword) {
+        console.log('TARGET PROMPT', ev.prompt)
+        eng.supplyTargetPassword(targetPassword)
+    }
 }, msg => console.error('[engine]', msg))
 
 async function main () {
@@ -85,6 +91,18 @@ async function main () {
         const tsha = crypto.createHash('sha256').update(fs.readFileSync(tdl.localPath)).digest('hex')
         if (tsha !== localSha) { throw new Error('target download sha mismatch') }
         await eng.execText(`rm -f -- ${JSON.stringify('/tmp/' + targetFile)}`)
+        if (target2Cmd) {
+            console.log('ENTER TARGET 2', target2Cmd)
+            const tcwd2 = await eng.enterTarget(target2Cmd)
+            console.log('ENTERED TARGET 2', tcwd2)
+            const tl2 = await eng.list(tcwd2)
+            console.log(`TARGET 2 LIST ok: ${tl2.path} entries=${tl2.entries.length}`)
+            await eng.exitTarget()
+            console.log('EXITED TARGET 2')
+            const lvl1 = await eng.execCommand('echo QFT_LEVEL1_OK')
+            if (!String(lvl1).includes('QFT_LEVEL1_OK')) { throw new Error('not back on level 1: ' + lvl1) }
+            console.log('LEVEL 1 RESTORED')
+        }
         await eng.exitTarget()
         console.log('EXITED TARGET')
         const back = await eng.execCommand('echo QFT_BACK_OK')

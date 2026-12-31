@@ -109,6 +109,15 @@ export interface UsersGroups {
 
 type Phase = 'starting' | 'boot' | 'wait-select' | 'entering' | 'targeting' | 'returning' | 'ready' | 'closed'
 
+/** One shell level reached by typing a command (kubectl exec / ssh ...). */
+interface TargetFrame {
+    command: string
+    marker: string
+    cwd: string
+    pid: string
+    host: string
+}
+
 function shq (s: any): string {
     return "'" + String(s).replace(/'/g, "'\\''") + "'"
 }
@@ -153,6 +162,7 @@ export class SshTransferEngine {
     // user supplied command on the login shell; the same interactive channel then belongs
     // to the target shell. targetMarker belongs to the wrapper that runs the user command
     // and prints `${marker}_EXIT:<code>` once the target shell has exited again.
+    private targetStack: TargetFrame[] = []
     private targeted = false
     private targetMarker: string | null = null
     private targetCommand: string | null = null
@@ -162,6 +172,8 @@ export class SshTransferEngine {
     private targetWatch = ''
     private targetExitExpected = false
     private targetWait: { resolve: (r: { kind: 'prompt' | 'exit', code?: string, output: string }) => void; reject: (e: Error) => void; timer: any } | null = null
+    private targetPrompt: { text: string, secret: boolean } | null = null
+    private targetSecrets: string[] = []
     private returnWait: { resolve: () => void; reject: (e: Error) => void; timer: any } | null = null
     private bootTimer: any = null
     private keepaliveTimer: any = null
@@ -300,101 +312,106 @@ export class SshTransferEngine {
         const cmd = String(command ?? '').replace(/[\r\n]+/g, ' ').trim()
         if (!cmd) { throw new Error('请输入进入目标的命令') }
         if (this.closed || this.streamClosed) { throw new Error('远端会话已关闭') }
-        if (this.targeted) { throw new Error('已经在目标环境中') }
         if (this.phase !== 'ready') { throw new Error('当前状态无法进入目标') }
         if (this.pending) { throw new Error('当前有操作正在进行，请稍后再试') }
+        const parent = this.currentTarget()
+        const previousHome = this.home
         if (!this.loginPid && !this.loginHost) {
             try { await this.captureLoginIdentity() } catch { /* reported below */ }
         }
         if (!this.loginPid && !this.loginHost) { throw new Error('无法确认登录机身份，无法安全进入目标') }
+        const basePid = parent ? parent.pid : this.loginPid
+        const baseHost = parent ? parent.host : this.loginHost
         const M = RS()
         this.phase = 'targeting'
         this.tail = ''
         this.targetWatch = ''
         this.targetRunSeen = false
+        this.targetPrompt = null
+        this.targetSecrets = []
         this.targetMarker = M
-        const wait = this.waitForTargetPrompt(60000)
+        const wait = this.waitForTargetPrompt(90000)
         const runGuard = setTimeout(() => {
             if (this.targetWait && !this.targetRunSeen) {
-                this.rejectTargetWait(new Error('进入命令没有被登录 shell 执行（可能是命令语法错误）'))
+                this.rejectTargetWait(new Error('进入命令没有被当前 shell 执行（可能是命令语法错误）'))
             }
         }, 15000)
-        this.log('entering target: ' + cmd)
+        this.log('entering target: ' + cmd + (parent ? ` (depth ${this.targetStack.length + 1})` : ''))
         try {
-            this.writeRaw(`M=${M}; echo \${M}_RUN; ${cmd}; echo \${M}_EXIT:$?\r`)
+            try {
+                this.writeRaw(`M=${M}; echo \${M}_RUN; ${cmd}; echo \${M}_EXIT:$?\r`)
+            } catch (e) {
+                this.rejectTargetWait(e as Error)
+            }
+            let res: { kind: 'prompt' | 'exit', code?: string, output: string }
+            res = await wait
+            clearTimeout(runGuard)
+            if (res.kind === 'exit') {
+                throw new Error(this.entryError('进入目标失败：命令已退出（退出码 ' + (res.code || '?') + '）', res.output))
+            }
+            const P = RS()
+            let out = ''
+            try {
+                out = await this.execText(`pwd; echo ${P}_T:$$:$(cat /proc/sys/kernel/hostname 2>/dev/null || hostname 2>/dev/null)`, 15000)
+            } catch (e) {
+                throw new Error(this.entryError('进入目标失败：无法确认目标环境（' + errText(e) + '）', res.output))
+            }
+            const id = this.parseProbe(out, P + '_T:')
+            if (!id) {
+                throw new Error(this.entryError('进入目标失败：目标环境没有返回身份信息', res.output))
+            }
+            const switched = (!!basePid && id.pid !== basePid) ||
+                (!!baseHost && !!id.host && id.host !== baseHost)
+            if (!switched) {
+                throw new Error(this.entryError('进入目标失败：命令已退出或仍在当前 shell 上', res.output))
+            }
+            const cwd = this.lastPathBefore(out, P + '_T:')
+            const frame: TargetFrame = { command: cmd, marker: M, cwd, pid: id.pid, host: id.host }
+            this.targetStack.push(frame)
+            this.phase = 'ready'
+            this.tail = ''
+            this.targetWatch = ''
+            this.targetPrompt = null
+            this.targeted = true
+            this.targetCommand = cmd
+            this.targetMarker = M
+            this.home = cwd
+            this.targetSecrets = []
+            this.log(`target ready: depth=${this.targetStack.length} pid=${id.pid} host=${id.host || '?'} cwd=${cwd}`)
+            this.emit({ ev: 'target', targeted: true, cwd: this.home, command: cmd, depth: this.targetStack.length })
+            this.lastActivity = Date.now()
+            this.armKeepalive()
+            return this.home
         } catch (e) {
             clearTimeout(runGuard)
-            this.targetMarker = null
+            this.targetPrompt = null
+            this.targetSecrets = []
+            this.tail = ''
+            this.targetWatch = ''
             this.phase = 'ready'
+            this.syncTargetState()
+            this.home = parent ? parent.cwd : previousHome
             this.rejectTargetWait(e as Error)
             throw e
         }
-        let res: { kind: 'prompt' | 'exit', code?: string, output: string }
-        try {
-            res = await wait
-        } catch (e) {
-            clearTimeout(runGuard)
-            this.targetMarker = null
-            this.phase = 'ready'
-            throw e
-        }
-        clearTimeout(runGuard)
-        if (res.kind === 'exit') {
-            this.targetMarker = null
-            this.phase = 'ready'
-            throw new Error(this.entryError('进入目标失败：命令已退出（退出码 ' + (res.code || '?') + '）', res.output))
-        }
-        const P = RS()
-        let out = ''
-        try {
-            out = await this.execText(`pwd; echo ${P}_T:$$:$(cat /proc/sys/kernel/hostname 2>/dev/null || hostname 2>/dev/null)`, 15000)
-        } catch (e) {
-            this.targetMarker = null
-            this.phase = 'ready'
-            throw new Error(this.entryError('进入目标失败：无法确认目标环境（' + errText(e) + '）', res.output))
-        }
-        const id = this.parseProbe(out, P + '_T:')
-        if (!id) {
-            this.targetMarker = null
-            this.phase = 'ready'
-            throw new Error(this.entryError('进入目标失败：目标环境没有返回身份信息', res.output))
-        }
-        const switched = (!!this.loginPid && id.pid !== this.loginPid) ||
-            (!!this.loginHost && !!id.host && id.host !== this.loginHost)
-        if (!switched) {
-            this.targetMarker = null
-            this.phase = 'ready'
-            throw new Error(this.entryError('进入目标失败：命令已退出或仍在登录机上', res.output))
-        }
-        const cwd = this.lastPathBefore(out, P + '_T:')
-        this.phase = 'ready'
-        this.targeted = true
-        this.targetCommand = cmd
-        this.home = cwd
-        this.tail = ''
-        this.targetWatch = ''
-        this.log(`target ready: pid=${id.pid} host=${id.host || '?'} cwd=${cwd}`)
-        this.emit({ ev: 'target', targeted: true, cwd: this.home, command: cmd })
-        this.lastActivity = Date.now()
-        this.armKeepalive()
-        return this.home
     }
 
-    /** Leave the current target shell and restore the login shell. Sends `exit`. */
+    /** Leave the current target shell (one level). Sends `exit`. */
     async exitTarget (): Promise<void> {
         if (this.closed || this.streamClosed) { throw new Error('远端会话已关闭') }
-        if (!this.targeted || this.phase !== 'ready') { throw new Error('当前不在目标环境中') }
+        if (!this.currentTarget() || this.phase !== 'ready') { throw new Error('当前不在目标环境中') }
         if (this.pending) { throw new Error('当前有操作正在进行，请稍后再试') }
         this.phase = 'returning'
         this.targetExitExpected = true
         this.tail = ''
+        this.targetPrompt = null
         this.clearTimers()
-        this.log('leaving target shell')
+        this.log('leaving target shell (depth ' + this.targetStack.length + ')')
         const wait = new Promise<void>((resolve, reject) => {
             const timer = setTimeout(() => {
                 if (this.returnWait && this.returnWait.timer === timer) {
                     this.returnWait = null
-                    reject(new Error('退出目标超时：未检测到回到登录机'))
+                    reject(new Error('退出目标超时：未检测到返回上一层'))
                 }
             }, 30000)
             this.returnWait = {
@@ -417,6 +434,33 @@ export class SshTransferEngine {
             if (this.targeted) { this.phase = 'ready'; this.armKeepalive() }
             throw e
         }
+    }
+
+    /** Answer a password / confirmation prompt shown by a target-entry command. */
+    supplyTargetPassword (password: string): void {
+        if (this.phase !== 'targeting' || !this.targetPrompt) { throw new Error('当前没有等待输入的提示') }
+        const answer = String(password ?? '').replace(/[\r\n]+/g, ' ')
+        if (answer) {
+            this.targetSecrets.push(answer)
+            if (this.targetSecrets.length > 5) { this.targetSecrets.splice(0, this.targetSecrets.length - 5) }
+        }
+        this.targetPrompt = null
+        this.log('target prompt: answered')
+        try {
+            this.writeRaw(answer + '\r')
+        } catch (e) {
+            this.rejectTargetWait(e as Error)
+            throw e
+        }
+    }
+
+    /** Abort an in-progress target entry and return to the current shell. */
+    abortTargetEntry (): void {
+        if (this.phase !== 'targeting') { return }
+        this.log('aborting target entry')
+        this.targetPrompt = null
+        try { this.writeRaw('\x03') } catch { /* ignore */ }
+        this.rejectTargetWait(new Error('已取消进入目标'))
     }
 
     /**
@@ -1051,7 +1095,7 @@ export class SshTransferEngine {
         // shell only gets control back when the target exits, at which point the
         // wrapper prints the marker. Check this before pending so a long operation
         // that was interrupted by the target exiting cannot swallow the marker.
-        if (this.targeted && this.targetMarker) {
+        if (this.targeted && this.targetMarker && this.phase !== 'targeting') {
             this.targetWatch += this.cleanText(text)
             if (this.targetWatch.length > 8192) { this.targetWatch = this.targetWatch.slice(-4096) }
             const em = this.targetWatch.match(new RegExp(this.targetMarker + '_EXIT:(\\d+)'))
@@ -1078,15 +1122,35 @@ export class SshTransferEngine {
             if (this.tail.length > 131072) { this.tail = this.tail.slice(-65536) }
             const w = this.targetWait
             if (w && this.targetMarker) {
-                const t = this.cleanText(this.tail)
-                if (t.includes(this.targetMarker + '_RUN')) { this.targetRunSeen = true }
+                let t = this.cleanText(this.tail)
+                // Ignore anything that was already in flight before the wrapper ran (a stale
+                // login prompt arriving after we sent the command). The wrapper's own RUN
+                // marker is the reliable start-of-command boundary.
+                if (!this.targetRunSeen) {
+                    const runIdx = t.indexOf(this.targetMarker + '_RUN')
+                    if (runIdx >= 0) {
+                        this.targetRunSeen = true
+                        this.tail = t.slice(runIdx + (this.targetMarker + '_RUN').length)
+                        t = this.cleanText(this.tail)
+                    }
+                }
+                if (!this.targetRunSeen) { return }
                 const em = t.match(new RegExp(this.targetMarker + '_EXIT:(\\d+)'))
                 if (em) {
+                    this.targetPrompt = null
                     w.resolve({ kind: 'exit', code: em[1], output: t })
                     return
                 }
                 if (this.enteredPrompt()) {
+                    this.targetPrompt = null
                     w.resolve({ kind: 'prompt', output: t })
+                } else if (this.phase === 'targeting') {
+                    const prompt = this.detectTargetPrompt(t)
+                    if (prompt && (!this.targetPrompt || this.targetPrompt.text !== prompt.text)) {
+                        this.targetPrompt = prompt
+                        this.log('target prompt: ' + prompt.text)
+                        this.emit({ ev: 'target-prompt', prompt: prompt.text, secret: prompt.secret })
+                    }
                 }
             }
         }
@@ -1116,7 +1180,10 @@ export class SshTransferEngine {
         const t = this.cleanText(output)
         const lines = t.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
             .filter(l => !/_RUN\b|_EXIT:\d+/.test(l))
-        const tail = lines.slice(-5).join(' | ')
+        let tail = lines.slice(-5).join(' | ')
+        for (const secret of this.targetSecrets) {
+            if (secret) { tail = tail.split(secret).join('******') }
+        }
         return tail ? `${message}：${tail.slice(-400)}` : message
     }
 
@@ -1176,25 +1243,62 @@ export class SshTransferEngine {
             this.returnWait = null
             try { r.reject(err) } catch { /* ignore */ }
         }
-        this.targeted = false
-        this.targetMarker = null
-        this.targetCommand = null
-        this.targetWatch = ''
+        this.targetStack = []
         this.targetExitExpected = false
+        this.syncTargetState()
+    }
+
+    private currentTarget (): TargetFrame | null {
+        return this.targetStack.length ? this.targetStack[this.targetStack.length - 1] : null
+    }
+
+    /** Re-sync the single-target mirrors used by the UI and the exit-marker watcher. */
+    private syncTargetState (): void {
+        const top = this.currentTarget()
+        this.targeted = !!top
+        this.targetMarker = top ? top.marker : null
+        this.targetCommand = top ? top.command : null
+        this.targetWatch = ''
+        this.targetRunSeen = false
+        this.targetPrompt = null
+    }
+
+    /** Recognize a password/passphrase/host-key question printed by the entry command. */
+    private detectTargetPrompt (text: string): { text: string, secret: boolean } | null {
+        const lines = text.split('\n').map(l => l.replace(/\r/g, '').trim()).filter(Boolean)
+        const last = lines[lines.length - 1] || ''
+        if (!last || last.length > 400) { return null }
+        if (/(?:password|passphrase)[^\n]{0,160}[:：]\s*$/i.test(last) || /密码[^\n]{0,120}[:：]\s*$/.test(last)) {
+            return { text: last, secret: true }
+        }
+        if (/are you sure you want to continue connecting[^\n]*\?\s*$/i.test(last) ||
+            /^please type ['"]?yes['"]?, ['"]?no['"]? or the fingerprint[:：]\s*$/i.test(last) ||
+            (/(?:yes\/no|\[y\/n\]|\(y\/n\))/i.test(last) && /[?？]\s*$/.test(last))) {
+            return { text: last, secret: false }
+        }
+        return null
     }
 
     private onTargetExit (code: string): void {
         if (this.closed) { return }
-        this.log('target shell exited with code ' + code)
+        const frame = this.currentTarget()
+        if (!frame) { return }
         const expected = this.targetExitExpected
         this.targetExitExpected = false
-        this.targeted = false
-        this.targetMarker = null
-        this.targetCommand = null
+        const depthBefore = this.targetStack.length
+        this.targetStack.pop()
+        this.targetPrompt = null
+        // Stop watching the old exit marker before restoring the parent. Otherwise the
+        // same marker could be matched again on the next chunk.
+        const parent = this.currentTarget()
+        this.targeted = !!parent
+        this.targetMarker = parent ? parent.marker : null
+        this.targetCommand = parent ? parent.command : null
         this.targetWatch = ''
+        this.log(`target shell exited with code ${code} (depth ${depthBefore} -> ${this.targetStack.length})`)
         if (this.pending) { this.failPending(new Error('目标容器会话已退出')) }
         const rw = this.returnWait
-        void this.restoreLogin(code, expected).then(() => {
+        void this.restoreParent(code, expected).then(() => {
             if (rw && this.returnWait === rw) {
                 clearTimeout(rw.timer)
                 this.returnWait = null
@@ -1206,24 +1310,39 @@ export class SshTransferEngine {
                 this.returnWait = null
                 rw.reject(err as Error)
             } else {
-                this.emit({ ev: 'error', message: '已退出目标容器，但恢复登录机失败: ' + errText(err) })
+                this.emit({ ev: 'error', message: '已退出目标容器，但恢复上一层失败: ' + errText(err) })
+                this.emit({ ev: 'target', targeted: false, expected: false, exitCode: code, depth: this.targetStack.length })
             }
         })
     }
 
-    private async restoreLogin (code: string, expected: boolean): Promise<void> {
+    private async restoreParent (code: string, expected: boolean): Promise<void> {
         this.phase = 'returning'
         this.tail = ''
+        this.targetWatch = ''
         try {
             await sleep(250)
             const out = await this.execText('pwd', 30000)
-            this.home = lastPathLine(out)
+            const cwd = lastPathLine(out)
+            const parent = this.currentTarget()
+            if (parent) { parent.cwd = cwd }
+            this.home = cwd
             this.phase = 'ready'
-            this.emit({ ev: 'target', targeted: false, cwd: this.home, exitCode: code, expected })
+            this.syncTargetState()
+            this.emit({
+                ev: 'target',
+                targeted: this.targeted,
+                cwd: this.home,
+                command: this.targetCommand || '',
+                exitCode: code,
+                expected,
+                depth: this.targetStack.length,
+            })
             this.lastActivity = Date.now()
             this.armKeepalive()
         } catch (e) {
             this.phase = 'ready'
+            this.syncTargetState()
             throw e
         }
     }

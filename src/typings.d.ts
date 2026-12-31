@@ -8,6 +8,8 @@ declare module 'tabby-core' {
         activeTab: any
         tabOpened$: any
         tabsChanged$: any
+        openNewTabRaw(params: any): any
+        openNewTab(params: any): any
     }
     export class ConfigService {
         store: any
@@ -37,6 +39,7 @@ declare module 'tabby-ssh' {
 }
 
 declare module 'tabby-settings' {
+    export class SettingsTabComponent {}
     export class SettingsTabProvider {
         id: string
         icon: string

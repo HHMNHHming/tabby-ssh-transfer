@@ -134,17 +134,16 @@ function makeServer () {
                     let cwd = root
                     let lineBuf = ''
                     let upload = null
-                    let targeted = false
-                    let enterMarker = ''
+                    let depth = 0
+                    let pendingPassword = null
+                    const enterMarkers = []
                     const loginPid = '10001'
                     const loginHost = 'mock-login'
-                    const targetPid = '20002'
-                    const targetHost = 'mock-target'
-                    const who = () => (targeted ? { pid: targetPid, host: targetHost } : { pid: loginPid, host: loginHost })
+                    const who = () => (depth ? { pid: String(20000 + depth), host: 'mock-target' + depth } : { pid: loginPid, host: loginHost })
                     const prompt = () => {
                         try {
                             const id = who()
-                            const p = targeted ? `root@${id.host}:${cwd.replace(root, '~')}# ` : `mock@localhost:${cwd.replace(root, '~')}$ `
+                            const p = depth ? `root@${id.host}:${cwd.replace(root, '~')}# ` : `mock@localhost:${cwd.replace(root, '~')}$ `
                             stream.write(p)
                         } catch { /* ignore */ }
                     }
@@ -153,15 +152,35 @@ function makeServer () {
                         if (process.env.QFT_DEBUG) { console.error('[mock] line:', JSON.stringify(line)) }
                         const tw = line.match(/^M=([A-Za-z0-9]+); echo \$\{M\}_RUN; ([\s\S]*); echo \$\{M\}_EXIT:\$\?$/)
                         if (tw) {
-                            enterMarker = tw[1]
-                            targeted = true
-                            stream.write(`${enterMarker}_RUN\r\n`)
+                            if (tw[2].includes('ASKPASS')) {
+                                pendingPassword = tw[1]
+                                stream.write(`${tw[1]}_RUN\r\n`)
+                                stream.write('Password: ')
+                                return true
+                            }
+                            enterMarkers.push(tw[1])
+                            depth++
+                            stream.write(`${tw[1]}_RUN\r\n`)
                             prompt()
                             return true
                         }
-                        if (targeted && line.trim() === 'exit') {
-                            const marker = enterMarker
-                            targeted = false
+                        if (pendingPassword) {
+                            const marker = pendingPassword
+                            pendingPassword = null
+                            if (line.trim() === 's3cr3t') {
+                                enterMarkers.push(marker)
+                                depth++
+                                prompt()
+                            } else {
+                                stream.write('BAD\r\n')
+                                stream.write(`${marker}_EXIT:7\r\n`)
+                                prompt()
+                            }
+                            return true
+                        }
+                        if (depth > 0 && line.trim() === 'exit') {
+                            const marker = enterMarkers.pop()
+                            depth--
                             stream.write(`${marker}_EXIT:0\r\n`)
                             prompt()
                             return true
@@ -316,7 +335,7 @@ server.listen(PORT, '127.0.0.1', () => {
         try { fs.rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ }
         process.exit(code === 0 ? 0 : 1)
     }
-    const child = spawn(process.execPath, [path.join(__dirname, 'engine.harness.js'), '--host', '127.0.0.1', '--port', String(PORT), '--user', 'mock', '--resource', '2', '--size', String(1024 * 1024), '--context', '--base', path.join(root, 'ctx'), '--target', 'bash --noprofile --norc'], {
+    const child = spawn(process.execPath, [path.join(__dirname, 'engine.harness.js'), '--host', '127.0.0.1', '--port', String(PORT), '--user', 'mock', '--resource', '2', '--size', String(1024 * 1024), '--context', '--base', path.join(root, 'ctx'), '--target', 'bash --noprofile --norc', '--target2', 'bash --noprofile --norc'], {
         stdio: 'inherit',
         env: { ...process.env, TABBY_TRANSFER_PASSWORD: 'mockpass' },
     })
@@ -327,6 +346,14 @@ server.listen(PORT, '127.0.0.1', () => {
             stdio: 'inherit',
             env: { ...process.env, TABBY_TRANSFER_PASSWORD: '' },
         })
-        second.on('exit', (code2) => { finish(code2) })
+        second.on('exit', (code2) => {
+            if (code2 !== 0) { finish(code2); return }
+            console.log('--- private key auth harness passed; running password-prompt target harness ---')
+            const third = spawn(process.execPath, [path.join(__dirname, 'engine.harness.js'), '--host', '127.0.0.1', '--port', String(PORT), '--user', 'mock', '--resource', '2', '--size', String(65536), '--target', 'ASKPASS', '--target-password', 's3cr3t'], {
+                stdio: 'inherit',
+                env: { ...process.env, TABBY_TRANSFER_PASSWORD: 'mockpass' },
+            })
+            third.on('exit', (code3) => { finish(code3) })
+        })
     })
 })

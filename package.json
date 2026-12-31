@@ -1,7 +1,7 @@
 {
   "name": "tabby-ssh-transfer",
-  "version": "0.12.0",
-  "description": "SSH transfer panel for Tabby: drag files or folders onto the panel to upload, click or multi-select files to download (including snapshot download without verification for files still being written), right-click for rename, copy/move, delete, new file/folder, download, copy path and permissions, enter containers/Pods by command (aliases supported), with configurable default remote path, quick commands and channel keepalive for OpenSSH ChannelTimeout, over the SSH shell channel",
+  "version": "0.13.0",
+  "description": "SSH transfer panel for Tabby: drag files or folders onto the panel to upload, click or multi-select files to download (including snapshot download without verification for files still being written), right-click for rename, copy/move, delete, new file/folder, download, copy path and permissions, enter containers/Pods by command (aliases supported, multiple nested levels with password prompt support and browser directory restore), with configurable default remote path, quick commands, channel keepalive for OpenSSH ChannelTimeout and an in-app update check, over the SSH shell channel",
   "keywords": [
     "tabby-plugin",
     "ssh",
@@ -21,7 +21,8 @@
     "test:prepare": "tsc src/engine.ts --outDir test/build --module commonjs --target es2020 --esModuleInterop --skipLibCheck --moduleResolution node --types node --lib es2020",
     "test:direct": "npm run test:prepare && node test/direct.test.js",
     "test:keepalive": "npm run test:prepare && node test/keepalive.test.js",
-    "test": "npm run test:direct && npm run test:keepalive",
+    "test:update": "rm -rf test/build-update && tsc src/update.ts --outDir test/build-update --module commonjs --target es2020 --esModuleInterop --resolveJsonModule --skipLibCheck --moduleResolution node --types node --lib es2020,dom && node test/update.test.js",
+    "test": "npm run test:direct && npm run test:keepalive && npm run test:update",
     "prepublishOnly": "npm run typecheck && npm run build"
   },
   "devDependencies": {
